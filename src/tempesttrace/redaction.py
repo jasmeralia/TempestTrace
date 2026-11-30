@@ -55,8 +55,9 @@ _REPEATED_QUOTED_KEY_LINES = re.compile(
 _JSON_OBJECT_START = re.compile(r'\{\s*(?:"|})')
 _JSON_ARRAY_START = re.compile(r'\[\s*(?:"|\[|\{|\]|-|[0-9]|(?:true|false|null)(?=[ \t\r\n,\]]))')
 _JSON_OPENING = re.compile(r"[\{\[]")
-_ESCAPED_JSON_OBJECT = re.compile(r"\{(?:\\.|[^{}\\])*\}")
-_OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$")
+_OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(
+    r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:(?:\r\n|\r|\n)[ \t]*)*$"
+)
 _TRAILING_QUOTED_VALUE_DELIMITERS = re.compile(r"(?:\\?[}\])>.,;:!?])*(?:\\?[\"'])?\s*\Z")
 _FREE_NAME = (
     r"(?:\\{0,8}+[\"']?[A-Za-z0-9_.-]{1,128}+\\{0,8}+[\"']?|"
@@ -186,7 +187,7 @@ _AUTH_HEADER = re.compile(
     r"[ \t]*[=:][ \t]*)([^\s,;]+)(?:[ \t]+([^\s,;]+))?"
 )
 _URL_TEXT = re.compile(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://[^\s]+")
-_URL_LINE = re.compile(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://[^\r\n]+")
+_URL_START = re.compile(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://")
 _LINE_SEPARATOR_RE = re.compile(r"[\n\r\u2028\u2029\u0085\x0b\x0c]")
 _CREDENTIAL_COMPONENT_SEPARATOR_RE = re.compile(
     r"(?i:%(?:26|2c|3b|7c|23|3f))|[,;|&#?:/\"'()\[\]{}<>`\s]+"
@@ -549,10 +550,15 @@ def _split_quoted_value_delimiters(value: str) -> tuple[str, str]:
 
 def _is_redacted_embedded_value(value: str) -> bool:
     value = _before_named_parameter(value)
-    quoted, suffix = _split_quoted_value_delimiters(value)
-    return _unquote(quoted) == REDACTED and (
-        not suffix or _TRAILING_QUOTED_VALUE_DELIMITERS.fullmatch(suffix) is not None
-    )
+    quoted, _suffix = _split_quoted_value_delimiters(value)
+    return _unquote(quoted) == REDACTED
+
+
+def _is_redacted_url_path_value(value: str) -> bool:
+    if value.startswith(('"', "'", "`", "\\")):
+        return _is_redacted_embedded_value(value)
+    path_value, _separator, _remainder = value.partition("/")
+    return _is_redacted_embedded_value(path_value)
 
 
 def _cookie_pair_promotable(name: str, value: str) -> bool:
@@ -579,6 +585,8 @@ def _cookie_pair_promotable(name: str, value: str) -> bool:
 
 def _fragment_secret_spans(text: str) -> list[tuple[int, int]]:
     """Return URL fragment value spans whose parameter names are credentials."""
+    if "://" not in text:
+        return []
     found: list[tuple[int, int]] = []
     for url_match in _URL_TEXT.finditer(text):
         fragment = text.find("#", url_match.start(), url_match.end())
@@ -1846,6 +1854,23 @@ def _outside_json_segments(text: str) -> list[tuple[int, int]]:
         cursor = end
     if cursor < len(text):
         spans.append((cursor, len(text)))
+    return spans
+
+
+def _url_path_spans(text: str) -> list[tuple[int, int]]:
+    """Return each URL's path span, even when several URLs share a log line."""
+    starts = list(_URL_START.finditer(text))
+    spans: list[tuple[int, int]] = []
+    for index, match in enumerate(starts):
+        line_end = text.find("\n", match.start())
+        if line_end < 0:
+            line_end = len(text)
+        end = min(line_end, starts[index + 1].start() if index + 1 < len(starts) else line_end)
+        for delimiter in "?#":
+            position = text.find(delimiter, match.end(), end)
+            if position >= 0:
+                end = min(end, position)
+        spans.append((match.start(), end))
     return spans
 
 
@@ -3187,27 +3212,24 @@ def _redact_embedded(  # noqa: PLR0912, PLR0915
             text = _sub_outside_json(text, pattern, replace_match)
     if "://" in text and _SENSITIVE_NAME_HINT.search(text):
         url_replacements: list[tuple[int, int, str]] = []
-        for url_match in _URL_LINE.finditer(text):
-            url_end = min(
-                (
-                    position
-                    for delimiter in "?#"
-                    if (position := url_match.group(0).find(delimiter)) >= 0
-                ),
-                default=len(url_match.group(0)),
-            )
-            path_end = url_match.start() + url_end
-            path_text = text[url_match.start() : path_end]
+        for path_start, path_end in _url_path_spans(text):
+            path_text = text[path_start:path_end]
             for match in _LOG_PATTERNS[0].finditer(path_text):
                 if not _is_sensitive_key(_log_match_key(match), value=_unquote(match.group(2))):
                     continue
                 replacement = replace_log(match, _LOG_PATTERNS[0])
                 original = match.group(1) + match.group(2)
                 if replacement != original:
+                    raw_value = match.group(2)
+                    if not raw_value.startswith(('"', "'", "`", "\\")) and "/" in raw_value:
+                        path_value, separator, remainder = raw_value.partition("/")
+                        replacement = (
+                            match.group(1) + _quoted_redacted(path_value) + separator + remainder
+                        )
                     url_replacements.append(
                         (
-                            url_match.start() + match.start(1),
-                            url_match.start() + match.end(2),
+                            path_start + match.start(1),
+                            path_start + match.end(2),
                             replacement,
                         )
                     )
@@ -3219,6 +3241,26 @@ def _redact_embedded(  # noqa: PLR0912, PLR0915
     return text
 
 
+def _escaped_json_object_spans(text: str) -> list[tuple[int, int]]:
+    """Find flat escaped-JSON object spans in one pass, ignoring escaped braces."""
+    spans: list[tuple[int, int]] = []
+    opening: int | None = None
+    escaped = False
+    for index, character in enumerate(text):
+        if escaped:
+            if character == "{" and opening is None:
+                opening = index
+            escaped = False
+        elif character == "\\":
+            escaped = True
+        elif character == "{":
+            opening = index
+        elif character == "}" and opening is not None:
+            spans.append((opening, index + 1))
+            opening = None
+    return spans
+
+
 def _redact_escaped_json(text: str, counts: dict[str, int], secrets: set[str]) -> str:
     """Redact JSON objects whose property quotes are escaped in a log string."""
     if r"\"" not in text:
@@ -3226,10 +3268,10 @@ def _redact_escaped_json(text: str, counts: dict[str, int], secrets: set[str]) -
     valid_json_spans = [(start, end) for start, end, _value, _context in _json_fragments(text)]
     pieces: list[str] = []
     cursor = 0
-    for match in _ESCAPED_JSON_OBJECT.finditer(text):
-        if any(start <= match.start() < end for start, end in valid_json_spans):
+    for start, end in _escaped_json_object_spans(text):
+        if any(span_start <= start < span_end for span_start, span_end in valid_json_spans):
             continue
-        raw = match.group(0)
+        raw = text[start:end]
         if r"\"" not in raw:
             continue
         try:
@@ -3241,8 +3283,8 @@ def _redact_escaped_json(text: str, counts: dict[str, int], secrets: set[str]) -
         if sum(counts.values()) == before:
             continue
         encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).replace('"', r"\"")
-        pieces.extend((text[cursor : match.start()], encoded))
-        cursor = match.end()
+        pieces.extend((text[cursor:start], encoded))
+        cursor = end
     if not pieces:
         return text
     pieces.append(text[cursor:])
@@ -3258,16 +3300,16 @@ def _protect_escaped_json(
     pieces: list[str] = []
     protected: dict[str, str] = {}
     cursor = 0
-    for index, match in enumerate(_ESCAPED_JSON_OBJECT.finditer(text)):
-        if any(start <= match.start() < end for start, end in valid_json_spans):
+    for index, (start, end) in enumerate(_escaped_json_object_spans(text)):
+        if any(span_start <= start < span_end for span_start, span_end in valid_json_spans):
             continue
-        if r"\"" not in match.group(0):
+        if r"\"" not in text[start:end]:
             continue
-        redacted = _redact_escaped_json(match.group(0), counts, secrets)
+        redacted = _redact_escaped_json(text[start:end], counts, secrets)
         marker = f"\x00ESCAPED_JSON_{index}\x00"
-        pieces.extend((text[cursor : match.start()], marker))
+        pieces.extend((text[cursor:start], marker))
         protected[marker] = redacted
-        cursor = match.end()
+        cursor = end
     if not protected:
         return text, protected
     pieces.append(text[cursor:])
@@ -3441,7 +3483,7 @@ def has_unredacted_embedded_json(text: str) -> bool:  # noqa: PLR0911, PLR0912
         for match in _URL_QUERY_SECRET.finditer(text)
     ):
         return True
-    if any(
+    if "://" in text and any(
         match.group(3) != f"{REDACTED}@" and _userinfo_candidate(match)
         for match in _URL_USERINFO.finditer(text)
     ):
@@ -3452,20 +3494,12 @@ def has_unredacted_embedded_json(text: str) -> bool:  # noqa: PLR0911, PLR0912
     ):
         return True
     if "://" in text:
-        for url_match in _URL_LINE.finditer(text):
-            url_end = min(
-                (
-                    position
-                    for delimiter in "?#"
-                    if (position := url_match.group(0).find(delimiter)) >= 0
-                ),
-                default=len(url_match.group(0)),
-            )
-            path_text = url_match.group(0)[:url_end]
+        for path_start, path_end in _url_path_spans(text):
+            path_text = text[path_start:path_end]
             for match in _LOG_PATTERNS[0].finditer(path_text):
                 if _is_sensitive_key(
                     _log_match_key(match), value=_unquote(match.group(2))
-                ) and not (_is_redacted_embedded_value(match.group(2))):
+                ) and not _is_redacted_url_path_value(match.group(2)):
                     return True
     if _SENSITIVE_NAME_HINT.search(text) and any(
         _unquote(value) != REDACTED and not noncredential

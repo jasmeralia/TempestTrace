@@ -219,6 +219,12 @@ tokens are harvested for cross-file scrubbing, along with existing Streamlabs to
 Escaped quoted JSON values in logs are unwrapped consistently by redaction and
 verification.
 
+Credential assignments embedded in URL path segments are redacted and verified, even
+when another URL appears earlier on the same log line. Streamlabs widget token
+verification scans each URL independently and accepts benign placeholder values. When
+redacting escaped credential values, preserve their closing quote and delimiter run;
+verification accepts the exact redaction marker followed by that closing syntax.
+
 Header arrays represented as name/value objects redact and harvest the sibling value
 when the name is sensitive; unrelated pairs remain untouched. Pair aliases are matched
 without regard to case and accept snake_case and camelCase forms. Name-like fields

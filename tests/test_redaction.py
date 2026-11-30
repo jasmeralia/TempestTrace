@@ -23,9 +23,11 @@ from tempesttrace.redaction import (
     _compiled_local_literals,
     _credential_literal_candidates,
     _embedded_secrets,
+    _escaped_json_object_spans,
     _free_text_credential_spans,
     _is_sensitive_key,
     _json_fragments,
+    _protect_escaped_json,
     _redact_embedded,
     _redact_escaped_json,
     _redact_object,
@@ -798,14 +800,28 @@ def test_redos_patterns_handle_hostile_inputs_promptly() -> None:
     script = r"""
 from tempesttrace.backup import _OBS_BASIC_HOTKEY_ASSIGNMENT as _backup_hotkey
 from tempesttrace.redaction import _OBS_BASIC_HOTKEY_ASSIGNMENT as _redaction_hotkey
-from tempesttrace.redaction import _protect_escaped_json, _redact_escaped_json
+from tempesttrace.redaction import (
+    _escaped_json_object_spans,
+    _protect_escaped_json,
+    _redact_embedded,
+    _redact_escaped_json,
+    has_unredacted_embedded_json,
+)
 
-text = r'{\"token\":\"' + (r'\z' * 24)
+text = r'{\"token\":\"' + (r'\z' * 100000)
 _redact_escaped_json(text, {}, set())
 _protect_escaped_json(text, {}, set())
-newline_heavy = "OBSBasic.StartStreaming=" + ("\n" * 24) + "X"
-assert _backup_hotkey.search(newline_heavy) is None
-assert _redaction_hotkey.search(newline_heavy) is None
+unclosed_escaped_objects = r'\"{' + (r'\{' * 100000)
+_escaped_json_object_spans(unclosed_escaped_objects)
+dot_heavy_non_url = "token " + ("a." * 100000)
+_redact_embedded(dot_heavy_non_url, {}, set())
+has_unredacted_embedded_json(dot_heavy_non_url)
+newline_heavy = "OBSBasic.StartStreaming=" + ("\n" * 100000)
+assert _backup_hotkey.fullmatch(newline_heavy) is not None
+assert _redaction_hotkey.fullmatch(newline_heavy) is not None
+bare_cr_hotkey = "OBSBasic.StartStreaming=" + ("\r" * 100000)
+assert _backup_hotkey.fullmatch(bare_cr_hotkey) is not None
+assert _redaction_hotkey.fullmatch(bare_cr_hotkey) is not None
 """
     subprocess.run(
         [sys.executable, "-c", script],
@@ -874,6 +890,14 @@ def test_redacted_escaped_assignment_with_closing_delimiters_passes_verifier(tex
     assert not has_unredacted_embedded_json(cleaned)
 
 
+def test_escaped_json_scanner_handles_escaped_opening_and_plain_braces() -> None:
+    assert _escaped_json_object_spans(r"\{plain}") == [(1, 8)]
+    plain_braces = r"\"{plain}"
+
+    assert _redact_escaped_json(plain_braces, {}, set()) == plain_braces
+    assert _protect_escaped_json(plain_braces, {}, set()) == (plain_braces, {})
+
+
 def test_url_attached_json_credential_is_redacted_and_detected(tmp_path: Path) -> None:
     text = 'https://streamlabs.com/widgets/alert-box/v3/{"access_token" = "PathSecret91"\\"\\}'
     path = tmp_path / "current.txt"
@@ -884,6 +908,33 @@ def test_url_attached_json_credential_is_redacted_and_detected(tmp_path: Path) -
     path.write_text(cleaned, encoding="utf-8")
 
     assert "PathSecret91" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+    assert not _secret_scan(path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        (
+            "https://a.example/?q=1 https://streamlabs.com/widgets/alert-box/v3/"
+            '{"access_token" = "Zq7Secret12345"\\"\\}'
+        ),
+        "https://a.example/#frag https://b.example/api/token=Zq7Secret12345/x",
+    ],
+)
+def test_sensitive_url_after_another_url_is_redacted_and_verified(
+    tmp_path: Path, text: str
+) -> None:
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+    assert _secret_scan(path)
+
+    cleaned = _redact_embedded(text, {}, set())
+    path.write_text(cleaned, encoding="utf-8")
+
+    assert "Zq7Secret12345" not in cleaned
+    if "/api/token=" in text:
+        assert "/api/token=<REDACTED>/x" in cleaned
     assert not has_unredacted_embedded_json(cleaned)
     assert not _secret_scan(path)
 
@@ -901,6 +952,13 @@ def test_back_to_back_streamlabs_urls_both_tokens_are_redacted_and_detected(
 
     assert "SecondPathSecret99" not in cleaned
     assert not has_unredacted_embedded_json(cleaned)
+    assert not _secret_scan(path)
+
+
+def test_streamlabs_benign_token_placeholder_is_not_treated_as_secret(tmp_path: Path) -> None:
+    path = tmp_path / "current.txt"
+    path.write_text("see https://streamlabs.com/widgets/v1/none here", encoding="utf-8")
+
     assert not _secret_scan(path)
 
 

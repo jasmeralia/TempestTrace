@@ -13,6 +13,16 @@ import pytest
 
 from tempesttrace import backup
 from tempesttrace.backup import BackupCancelled, create_backup
+from tempesttrace.redaction import (
+    _OBS_BASIC_HOTKEY_ASSIGNMENT as redaction_hotkey_assignment,
+)
+from tempesttrace.redaction import (
+    _escaped_json_object_spans,
+    _protect_escaped_json,
+    _redact_embedded,
+    _redact_escaped_json,
+    has_unredacted_embedded_json,
+)
 
 
 def _run_with_safety_ceiling(action, ceiling: float = 20.0) -> float:
@@ -1914,6 +1924,29 @@ def test_hotkey_context_handles_many_blank_lines_promptly() -> None:
     _run_with_safety_ceiling(lambda: backup._is_hotkey_signature_context(text, start), 2.0)
 
 
+def test_changed_hotkey_patterns_handle_hundred_thousand_newlines_promptly() -> None:
+    newlines = "OBSBasic.StartStreaming=" + ("\n" * 100_000)
+    bare_cr = "OBSBasic.StartStreaming=" + ("\r" * 100_000)
+    for text in (newlines, bare_cr):
+        assert backup._OBS_BASIC_HOTKEY_ASSIGNMENT.fullmatch(text) is not None
+        _run_with_safety_ceiling(
+            lambda text=text: backup._OBS_BASIC_HOTKEY_ASSIGNMENT.fullmatch(text), 2.0
+        )
+        assert redaction_hotkey_assignment.fullmatch(text) is not None
+        _run_with_safety_ceiling(lambda text=text: redaction_hotkey_assignment.fullmatch(text), 2.0)
+
+
+def test_escaped_json_scanner_and_slow_url_probe_inputs_stay_prompt() -> None:
+    escaped = r"\"{" + (r"\{" * 100_000)
+    _run_with_safety_ceiling(lambda: _escaped_json_object_spans(escaped), 2.0)
+    _run_with_safety_ceiling(lambda: _redact_escaped_json(escaped, {}, set()), 2.0)
+    _run_with_safety_ceiling(lambda: _protect_escaped_json(escaped, {}, set()), 2.0)
+
+    no_url = "token " + ("a." * 100_000)
+    _run_with_safety_ceiling(lambda: _redact_embedded(no_url, {}, set()), 2.0)
+    _run_with_safety_ceiling(lambda: has_unredacted_embedded_json(no_url), 2.0)
+
+
 def test_private_verifier_does_not_join_quoted_assignments_across_lines(tmp_path: Path) -> None:
     path = tmp_path / "current.txt"
     path.write_text('loaded {\\"token\\"\nsee "docs"\n', encoding="utf-8")
@@ -2154,6 +2187,11 @@ def test_quoted_log_credential_fails_backup_verification_if_not_redacted(
         r'msg="token=\"BackupSecret91\""',
         'https://streamlabs.com/widgets/alert-box/v3/{"access_token" = "PathSecret91"\\"\\}',
         r"https://streamlabs.com/widgets/alert-box/v3/)\}https://streamlabs.com/widgets/alert-box/v3/SecondPathSecret99",
+        (
+            "https://a.example/?q=1 https://streamlabs.com/widgets/alert-box/v3/"
+            '{"access_token" = "Zq7Secret12345"\\"\\}'
+        ),
+        "https://a.example/#frag https://b.example/api/token=Zq7Secret12345/x",
     ],
 )
 def test_escaped_json_redaction_keeps_log_in_backup(tmp_path: Path, log_text: str) -> None:
@@ -2163,6 +2201,8 @@ def test_escaped_json_redaction_keeps_log_in_backup(tmp_path: Path, log_text: st
     log_path = source / "logs/2026-01-01.txt"
     log_path.write_text(log_text, encoding="utf-8")
     assert backup._secret_scan(log_path)
+    if "Zq7Secret12345" in log_text:
+        assert backup._independent_secret_scan(log_text)
 
     result = create_backup(source, destination)
 
@@ -2174,9 +2214,31 @@ def test_escaped_json_redaction_keeps_log_in_backup(tmp_path: Path, log_text: st
         cleaned = archive.read("logs/2026-01-01.txt").decode("utf-8")
         assert all(
             secret not in cleaned
-            for secret in ("BackupSecret91", "PathSecret91", "SecondPathSecret99")
+            for secret in (
+                "BackupSecret91",
+                "PathSecret91",
+                "SecondPathSecret99",
+                "Zq7Secret12345",
+            )
         )
         assert "<REDACTED>" in cleaned
+
+
+def test_streamlabs_benign_token_placeholder_remains_in_backup(tmp_path: Path) -> None:
+    source = fixture(tmp_path / "obs")
+    destination = tmp_path / "out"
+    destination.mkdir()
+    log_path = source / "logs/2026-01-01.txt"
+    log_path.write_text("see https://streamlabs.com/widgets/v1/none here", encoding="utf-8")
+    assert not backup._secret_scan(log_path)
+
+    result = create_backup(source, destination)
+
+    with zipfile.ZipFile(result.archive) as archive:
+        assert "logs/2026-01-01.txt" in archive.namelist()
+        manifest = json.loads(archive.read("manifest.json"))
+        assert not any(item["path"] == "logs/2026-01-01.txt" for item in manifest["skipped"])
+        assert b"https://streamlabs.com/widgets/v1/none" in archive.read("logs/2026-01-01.txt")
 
 
 def test_cancel_during_zip_packaging_keeps_final_archive_unpromoted(tmp_path: Path) -> None:

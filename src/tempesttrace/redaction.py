@@ -55,6 +55,7 @@ _REPEATED_QUOTED_KEY_LINES = re.compile(
 _JSON_OBJECT_START = re.compile(r'\{\s*(?:"|})')
 _JSON_ARRAY_START = re.compile(r'\[\s*(?:"|\[|\{|\]|-|[0-9]|(?:true|false|null)(?=[ \t\r\n,\]]))')
 _JSON_OPENING = re.compile(r"[\{\[]")
+_ESCAPED_JSON_OBJECT = re.compile(r"\{(?:\\.|[^{}\\])*\}")
 _FREE_NAME = (
     r"(?:\\{0,8}+[\"']?[A-Za-z0-9_.-]{1,128}+\\{0,8}+[\"']?|"
     r"%22[A-Za-z0-9_.-]{1,128}+%22|%27[A-Za-z0-9_.-]{1,128}+%27)"
@@ -2471,12 +2472,11 @@ def _embedded_secrets(text: str) -> set[str]:  # noqa: PLR0912
             for literal in _credential_literal_candidates(text[start:end])
             if _looks_like_rtmp_harvest(literal)
         )
-    if "streamlabs.com/" in text.casefold():
-        values.update(
-            literal
-            for match in _STREAMLABS_WIDGET_TOKEN.finditer(text)
-            for literal in _credential_literal_candidates(match.group(2))
-        )
+    values.update(
+        literal
+        for match in _STREAMLABS_WIDGET_TOKEN.finditer(text)
+        for literal in _credential_literal_candidates(match.group(2))
+    )
     for start, end in _fragment_secret_spans(text):
         values.update(
             literal
@@ -2738,7 +2738,10 @@ def _json_fragments(text: str) -> list[tuple[int, int, Any, tuple[str, ...]]]:  
         # in the same object still receive normal structural redaction.
         context = (
             ("<embedded>", "__obsbasic_hotkey_binding__")
-            if re.search(r"(?i)\bOBSBasic\.[\w.]+\s*=\s*(?:\r?\n\s*)*$", assignment_prefix)
+            if re.search(
+                r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$",
+                assignment_prefix,
+            )
             else ("<embedded>",)
         )
         fragments.append((start, end, value, context))
@@ -3059,8 +3062,7 @@ def _redact_embedded(  # noqa: PLR0912, PLR0915
 
     if "://" in text and "@" in text:
         text = _sub_outside_json(text, _URL_USERINFO, redact_userinfo)
-    if "streamlabs.com/" in text.casefold():
-        text = _sub_outside_json(text, _STREAMLABS_WIDGET_TOKEN, replace)
+    text = _sub_outside_json(text, _STREAMLABS_WIDGET_TOKEN, replace)
     if "streamelements.com/overlay/" in text.casefold():
 
         def redact_elements(match: re.Match[str]) -> str:
@@ -3169,11 +3171,10 @@ def _redact_escaped_json(text: str, counts: dict[str, int], secrets: set[str]) -
     """Redact JSON objects whose property quotes are escaped in a log string."""
     if r"\"" not in text:
         return text
-    pattern = re.compile(r"\{(?:\\.|[^{}])*\}")
     valid_json_spans = [(start, end) for start, end, _value, _context in _json_fragments(text)]
     pieces: list[str] = []
     cursor = 0
-    for match in pattern.finditer(text):
+    for match in _ESCAPED_JSON_OBJECT.finditer(text):
         if any(start <= match.start() < end for start, end in valid_json_spans):
             continue
         raw = match.group(0)
@@ -3201,12 +3202,11 @@ def _protect_escaped_json(
 ) -> tuple[str, dict[str, str]]:
     if r"\"" not in text:
         return text, {}
-    pattern = re.compile(r"\{(?:\\.|[^{}])*\}")
     valid_json_spans = [(start, end) for start, end, _value, _context in _json_fragments(text)]
     pieces: list[str] = []
     protected: dict[str, str] = {}
     cursor = 0
-    for index, match in enumerate(pattern.finditer(text)):
+    for index, match in enumerate(_ESCAPED_JSON_OBJECT.finditer(text)):
         if any(start <= match.start() < end for start, end in valid_json_spans):
             continue
         if r"\"" not in match.group(0):

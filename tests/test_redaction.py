@@ -1,6 +1,8 @@
 import json
 import random
 import re
+import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -788,6 +790,30 @@ def test_long_literal_compilation_scales_across_credential_lengths() -> None:
 
 def test_escaped_json_credential_is_harvested() -> None:
     assert "s3cret99xxK" in _embedded_secrets('Console: "{\\"token\\":\\"s3cret99xxK\\"}"')
+
+
+def test_unterminated_escape_heavy_json_is_processed_promptly() -> None:
+    script = r"""
+from tempesttrace.redaction import _protect_escaped_json, _redact_escaped_json
+text = r'{\"token\":\"' + (r'\z' * 24)
+_redact_escaped_json(text, {}, set())
+_protect_escaped_json(text, {}, set())
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        timeout=5,
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_streamlabs_token_matching_requires_the_exact_host() -> None:
+    text = "https://evilstreamlabs.com/widgets/alert-box/v3/NOT_A_TOKEN"
+
+    assert "NOT_A_TOKEN" not in _embedded_secrets(text)
+    assert _redact_embedded(text, {}, set()) == text
 
 
 def test_escaped_json_scan_skips_plain_json_logs(monkeypatch: pytest.MonkeyPatch) -> None:

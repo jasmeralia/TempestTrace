@@ -1895,6 +1895,12 @@ def test_private_verifier_accepts_redacted_values_with_encoded_quotes(
     assert not backup._secret_scan(path)
 
 
+def test_hotkey_context_does_not_accept_newline_before_equals() -> None:
+    text = 'OBSBasic.StartStreaming\n=\n{"key":'
+
+    assert not backup._is_hotkey_signature_context(text, text.index('"key"'))
+
+
 def test_private_verifier_does_not_join_quoted_assignments_across_lines(tmp_path: Path) -> None:
     path = tmp_path / "current.txt"
     path.write_text('loaded {\\"token\\"\nsee "docs"\n', encoding="utf-8")

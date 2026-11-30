@@ -1901,6 +1901,19 @@ def test_hotkey_context_does_not_accept_newline_before_equals() -> None:
     assert not backup._is_hotkey_signature_context(text, text.index('"key"'))
 
 
+def test_hotkey_context_accepts_obsbasic_assignment_prefix() -> None:
+    text = "OBSBasic.StartStreaming="
+
+    assert backup._is_hotkey_signature_context(text, len(text))
+
+
+def test_hotkey_context_handles_many_blank_lines_promptly() -> None:
+    text = "OBSBasic.StartStreaming=\n" + ("\n" * 40000) + '{"key":'
+    start = text.index('"key"')
+
+    _run_with_safety_ceiling(lambda: backup._is_hotkey_signature_context(text, start), 2.0)
+
+
 def test_private_verifier_does_not_join_quoted_assignments_across_lines(tmp_path: Path) -> None:
     path = tmp_path / "current.txt"
     path.write_text('loaded {\\"token\\"\nsee "docs"\n', encoding="utf-8")

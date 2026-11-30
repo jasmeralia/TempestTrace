@@ -56,6 +56,8 @@ _JSON_OBJECT_START = re.compile(r'\{\s*(?:"|})')
 _JSON_ARRAY_START = re.compile(r'\[\s*(?:"|\[|\{|\]|-|[0-9]|(?:true|false|null)(?=[ \t\r\n,\]]))')
 _JSON_OPENING = re.compile(r"[\{\[]")
 _ESCAPED_JSON_OBJECT = re.compile(r"\{(?:\\.|[^{}\\])*\}")
+_OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$")
+_TRAILING_QUOTED_VALUE_DELIMITERS = re.compile(r"(?:\\?[}\])>.,;:!?])*(?:\\?[\"'])?\s*\Z")
 _FREE_NAME = (
     r"(?:\\{0,8}+[\"']?[A-Za-z0-9_.-]{1,128}+\\{0,8}+[\"']?|"
     r"%22[A-Za-z0-9_.-]{1,128}+%22|%27[A-Za-z0-9_.-]{1,128}+%27)"
@@ -527,6 +529,21 @@ def _before_named_parameter(value: str) -> str:
     if name not in {"expires_in", "token_type", "scope", "region", "state", "expires"}:
         return value
     return value[: match.start()]
+
+
+def _split_quoted_value_delimiters(value: str) -> tuple[str, str]:
+    opening = re.match(r"(\\*[\"'])", value)
+    if opening is None:
+        return value, ""
+    delimiter = opening.group(1)
+    cursor = opening.end()
+    while (position := value.find(delimiter, cursor)) >= 0:
+        end = position + len(delimiter)
+        suffix = value[end:]
+        if _TRAILING_QUOTED_VALUE_DELIMITERS.fullmatch(suffix):
+            return value[:end], suffix
+        cursor = end
+    return value, ""
 
 
 def _cookie_pair_promotable(name: str, value: str) -> bool:
@@ -2738,10 +2755,7 @@ def _json_fragments(text: str) -> list[tuple[int, int, Any, tuple[str, ...]]]:  
         # in the same object still receive normal structural redaction.
         context = (
             ("<embedded>", "__obsbasic_hotkey_binding__")
-            if re.search(
-                r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$",
-                assignment_prefix,
-            )
+            if _OBS_BASIC_HOTKEY_ASSIGNMENT.search(assignment_prefix)
             else ("<embedded>",)
         )
         fragments.append((start, end, value, context))
@@ -2956,7 +2970,8 @@ def _redact_embedded(  # noqa: PLR0912, PLR0915
         raw_value = match.group(2)
         trimmed_value = _before_named_parameter(raw_value)
         trailing_parameters = raw_value[len(trimmed_value) :]
-        raw_value = trimmed_value
+        raw_value, closing_delimiters = _split_quoted_value_delimiters(trimmed_value)
+        trailing_parameters = closing_delimiters + trailing_parameters
         literal = _unquote(raw_value)
         if _yaml_block_marker(literal):
             return match.group(1) + match.group(2)

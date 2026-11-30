@@ -58,6 +58,7 @@ MAX_FILE_SIZE = 32 * 1024 * 1024
 MAX_TOTAL_SIZE = 512 * 1024 * 1024
 MAX_LOG_FILES = 5
 ALLOWED_PROFILE_SUFFIXES = {".ini", ".json", ".txt"}
+_OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(r"(?i)OBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$")
 _INDEPENDENT_SECRET_ASSIGNMENT = re.compile(
     rf"(?i)(?<![A-Za-z0-9_.\-\"'])(?=(?P<name>{_SENSITIVE_FREE_NAME})"
     r"[ \t]*[=:][ \t]*(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|`[^`\r\n]*`|"
@@ -768,13 +769,13 @@ def _independent_header_value_redacted(value: object) -> bool:
 def _is_hotkey_signature_context(text: str, start: int) -> bool:
     line_start = text.rfind("\n", 0, start) + 1
     prefix = text[line_start:start]
-    if re.search(r"(?i)OBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$", prefix):
+    if _OBS_BASIC_HOTKEY_ASSIGNMENT.search(prefix):
         return True
     preceding = text[:start]
     assignments = list(re.finditer(r"(?i)OBSBasic\.[\w.]+[ \t]*=", preceding))
     if assignments:
         between = preceding[assignments[-1].end() :]
-        between = re.sub(r"(?m)^\s*(?:#|;|//)[^\r\n]*", "", between)
+        between = re.sub(r"(?m)^[ \t]*(?:#|;|//)[^\r\n]*", "", between)
         between = re.sub(r"/\*[\s\S]*?(?:\*/|$)", "", between)
         if re.fullmatch(r"\s*\{\s*", between):
             return True

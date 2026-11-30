@@ -1,4 +1,5 @@
 import json
+import os
 import random
 import re
 import subprocess
@@ -792,18 +793,32 @@ def test_escaped_json_credential_is_harvested() -> None:
     assert "s3cret99xxK" in _embedded_secrets('Console: "{\\"token\\":\\"s3cret99xxK\\"}"')
 
 
-def test_unterminated_escape_heavy_json_is_processed_promptly() -> None:
+def test_redos_patterns_handle_hostile_inputs_promptly() -> None:
     script = r"""
+from tempesttrace.backup import _OBS_BASIC_HOTKEY_ASSIGNMENT as _backup_hotkey
+from tempesttrace.redaction import _OBS_BASIC_HOTKEY_ASSIGNMENT as _redaction_hotkey
 from tempesttrace.redaction import _protect_escaped_json, _redact_escaped_json
+
 text = r'{\"token\":\"' + (r'\z' * 24)
 _redact_escaped_json(text, {}, set())
 _protect_escaped_json(text, {}, set())
+newline_heavy = "OBSBasic.StartStreaming=" + ("\n" * 24) + "X"
+assert _backup_hotkey.search(newline_heavy) is None
+assert _redaction_hotkey.search(newline_heavy) is None
 """
     subprocess.run(
         [sys.executable, "-c", script],
         check=True,
         timeout=5,
         cwd=Path(__file__).resolve().parents[1],
+        env={
+            **{
+                name: os.environ[name]
+                for name in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+                if name in os.environ
+            },
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        },
         capture_output=True,
         text=True,
     )
@@ -814,6 +829,32 @@ def test_streamlabs_token_matching_requires_the_exact_host() -> None:
 
     assert "NOT_A_TOKEN" not in _embedded_secrets(text)
     assert _redact_embedded(text, {}, set()) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            r"{\"token\":\"EscapedTailSecret123\"\}\"",
+            r"{\"token\":\"<REDACTED>\"\}\"",
+        ),
+        (
+            r"token=\"EscapedTailSecret123\"}\"",
+            r"token=\"<REDACTED>\"}\"",
+        ),
+    ],
+)
+def test_redaction_preserves_closing_delimiters_after_escaped_secret(
+    tmp_path: Path, text: str, expected: str
+) -> None:
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+
+    redact_file_with_secrets(path)
+
+    cleaned = path.read_text(encoding="utf-8")
+    assert cleaned == expected
+    assert "EscapedTailSecret123" not in cleaned
 
 
 def test_escaped_json_scan_skips_plain_json_logs(monkeypatch: pytest.MonkeyPatch) -> None:

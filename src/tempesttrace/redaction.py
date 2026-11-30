@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-RULE_VERSION = 26
+RULE_VERSION = 27
 REDACTED = "<REDACTED>"
 _QUOTE_DELIMITER = (
     r"(?:\\*['\"]|`|&(?:quot|apos|ldquo|rdquo|lsquo|rsquo);|"
@@ -114,7 +114,7 @@ _URL_USERINFO = re.compile(r"(?i)(\b[A-Za-z][A-Za-z0-9+.-]*://)([^:/?#@\[\]\s]*)
 _RTMP_URL = re.compile(r"(?i)\b(?:rtmp|rtmps|rtmpe|rtmpt|rtmpte|rtmfp)://[^\s]+")
 _STREAMLABS_WIDGET_TOKEN = re.compile(
     r"(?i)(https?://(?:www\.)?streamlabs\.com/(?:widgets/)?[^/?#\s]+/v\d+/)"
-    r"([^/?#\s\"'<>]+)"
+    r"((?:(?!https?://)[^/?#\s\"'<>])+)"
 )
 _STREAMELEMENTS_TOKEN = re.compile(
     r"(?i)(https?://(?:www\.)?streamelements\.com/overlay/[^/?#\s]+/)"
@@ -186,6 +186,7 @@ _AUTH_HEADER = re.compile(
     r"[ \t]*[=:][ \t]*)([^\s,;]+)(?:[ \t]+([^\s,;]+))?"
 )
 _URL_TEXT = re.compile(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://[^\s]+")
+_URL_LINE = re.compile(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://[^\r\n]+")
 _LINE_SEPARATOR_RE = re.compile(r"[\n\r\u2028\u2029\u0085\x0b\x0c]")
 _CREDENTIAL_COMPONENT_SEPARATOR_RE = re.compile(
     r"(?i:%(?:26|2c|3b|7c|23|3f))|[,;|&#?:/\"'()\[\]{}<>`\s]+"
@@ -544,6 +545,14 @@ def _split_quoted_value_delimiters(value: str) -> tuple[str, str]:
             return value[:end], suffix
         cursor = end
     return value, ""
+
+
+def _is_redacted_embedded_value(value: str) -> bool:
+    value = _before_named_parameter(value)
+    quoted, suffix = _split_quoted_value_delimiters(value)
+    return _unquote(quoted) == REDACTED and (
+        not suffix or _TRAILING_QUOTED_VALUE_DELIMITERS.fullmatch(suffix) is not None
+    )
 
 
 def _cookie_pair_promotable(name: str, value: str) -> bool:
@@ -3176,6 +3185,34 @@ def _redact_embedded(  # noqa: PLR0912, PLR0915
             text = _sub_overlapping_assignments(text, replace_match)
         else:
             text = _sub_outside_json(text, pattern, replace_match)
+    if "://" in text and _SENSITIVE_NAME_HINT.search(text):
+        url_replacements: list[tuple[int, int, str]] = []
+        for url_match in _URL_LINE.finditer(text):
+            url_end = min(
+                (
+                    position
+                    for delimiter in "?#"
+                    if (position := url_match.group(0).find(delimiter)) >= 0
+                ),
+                default=len(url_match.group(0)),
+            )
+            path_end = url_match.start() + url_end
+            path_text = text[url_match.start() : path_end]
+            for match in _LOG_PATTERNS[0].finditer(path_text):
+                if not _is_sensitive_key(_log_match_key(match), value=_unquote(match.group(2))):
+                    continue
+                replacement = replace_log(match, _LOG_PATTERNS[0])
+                original = match.group(1) + match.group(2)
+                if replacement != original:
+                    url_replacements.append(
+                        (
+                            url_match.start() + match.start(1),
+                            url_match.start() + match.end(2),
+                            replacement,
+                        )
+                    )
+        for start, end, replacement in reversed(url_replacements):
+            text = text[:start] + replacement + text[end:]
     if escaped_json:
         marker_pattern = re.compile("|".join(re.escape(marker) for marker in escaped_json))
         text = marker_pattern.sub(lambda match: escaped_json[match.group(0)], text)
@@ -3414,6 +3451,22 @@ def has_unredacted_embedded_json(text: str) -> bool:  # noqa: PLR0911, PLR0912
         for start, end, _literal, _ungated in _free_text_credential_spans(text)
     ):
         return True
+    if "://" in text:
+        for url_match in _URL_LINE.finditer(text):
+            url_end = min(
+                (
+                    position
+                    for delimiter in "?#"
+                    if (position := url_match.group(0).find(delimiter)) >= 0
+                ),
+                default=len(url_match.group(0)),
+            )
+            path_text = url_match.group(0)[:url_end]
+            for match in _LOG_PATTERNS[0].finditer(path_text):
+                if _is_sensitive_key(
+                    _log_match_key(match), value=_unquote(match.group(2))
+                ) and not (_is_redacted_embedded_value(match.group(2))):
+                    return True
     if _SENSITIVE_NAME_HINT.search(text) and any(
         _unquote(value) != REDACTED and not noncredential
         for _name, value, _start, _end, noncredential in _comment_assignments(text)
@@ -3434,7 +3487,7 @@ def has_unredacted_embedded_json(text: str) -> bool:  # noqa: PLR0911, PLR0912
                     in {"wwwauthenticate", "proxyauthenticate"}
                     and _scheme_word(_unquote(match.group(2)))
                 )
-                and _unquote(_before_named_parameter(match.group(2))) != REDACTED
+                and not _is_redacted_embedded_value(match.group(2))
                 and not (
                     _yaml_block_marker(_unquote(match.group(2)))
                     and resolve_credential_token(match.string, match.start(2)) is None

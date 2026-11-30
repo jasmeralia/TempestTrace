@@ -30,6 +30,7 @@ from tempesttrace.redaction import (
     _redact_escaped_json,
     _redact_object,
     _scrub_text,
+    _split_quoted_value_delimiters,
     _strong_embedded_secrets,
     has_unredacted_embedded_json,
     has_unredacted_fields,
@@ -661,8 +662,8 @@ def backup_secret_scan(path: Path) -> bool:
     return _secret_scan(path)
 
 
-def test_rule_version_is_twenty_six_after_rule_update() -> None:
-    assert RULE_VERSION == 26
+def test_rule_version_is_twenty_seven_after_rule_update() -> None:
+    assert RULE_VERSION == 27
 
 
 @pytest.mark.parametrize(
@@ -855,6 +856,58 @@ def test_redaction_preserves_closing_delimiters_after_escaped_secret(
     cleaned = path.read_text(encoding="utf-8")
     assert cleaned == expected
     assert "EscapedTailSecret123" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"{\"token\":\"X\"\}\"",
+        r"token=\"X\"}\"",
+        r'msg="token=\"X\""',
+    ],
+)
+def test_redacted_escaped_assignment_with_closing_delimiters_passes_verifier(text: str) -> None:
+    cleaned = _redact_embedded(text, {}, set())
+
+    assert "X" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+
+
+def test_url_attached_json_credential_is_redacted_and_detected(tmp_path: Path) -> None:
+    text = 'https://streamlabs.com/widgets/alert-box/v3/{"access_token" = "PathSecret91"\\"\\}'
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+    assert _secret_scan(path)
+
+    cleaned = _redact_embedded(text, {}, set())
+    path.write_text(cleaned, encoding="utf-8")
+
+    assert "PathSecret91" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+    assert not _secret_scan(path)
+
+
+def test_back_to_back_streamlabs_urls_both_tokens_are_redacted_and_detected(
+    tmp_path: Path,
+) -> None:
+    text = r"https://streamlabs.com/widgets/alert-box/v3/)\}https://streamlabs.com/widgets/alert-box/v3/SecondPathSecret99"
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+    assert _secret_scan(path)
+
+    cleaned = _redact_embedded(text, {}, set())
+    path.write_text(cleaned, encoding="utf-8")
+
+    assert "SecondPathSecret99" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+    assert not _secret_scan(path)
+
+
+def test_quoted_value_with_inner_quote_continues_delimiter_scan() -> None:
+    value = '"Inner"QuoteSecret99 still value"tail'
+
+    assert _split_quoted_value_delimiters(value) == (value, "")
 
 
 def test_escaped_json_scan_skips_plain_json_logs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3078,8 +3131,8 @@ def test_empty_sensitive_ini_does_not_swallow_assignments(tmp_path: Path) -> Non
     assert "[Accessibility]" in cleaned and "ExpireTime=1790000000" in cleaned
 
 
-def test_rule_version_is_twenty_six() -> None:
-    assert RULE_VERSION == 26
+def test_rule_version_is_twenty_seven() -> None:
+    assert RULE_VERSION == 27
 
 
 def test_embedded_webhook_bracket_pairs_redact_and_harvest() -> None:

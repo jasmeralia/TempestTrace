@@ -2146,6 +2146,39 @@ def test_quoted_log_credential_fails_backup_verification_if_not_redacted(
         assert any(item["reason"] == "verification_secret_found" for item in manifest["skipped"])
 
 
+@pytest.mark.parametrize(
+    "log_text",
+    [
+        r"{\"token\":\"BackupSecret91\"\}\"",
+        r"token=\"BackupSecret91\"}\"",
+        r'msg="token=\"BackupSecret91\""',
+        'https://streamlabs.com/widgets/alert-box/v3/{"access_token" = "PathSecret91"\\"\\}',
+        r"https://streamlabs.com/widgets/alert-box/v3/)\}https://streamlabs.com/widgets/alert-box/v3/SecondPathSecret99",
+    ],
+)
+def test_escaped_json_redaction_keeps_log_in_backup(tmp_path: Path, log_text: str) -> None:
+    source = fixture(tmp_path / "obs")
+    destination = tmp_path / "out"
+    destination.mkdir()
+    log_path = source / "logs/2026-01-01.txt"
+    log_path.write_text(log_text, encoding="utf-8")
+    assert backup._secret_scan(log_path)
+
+    result = create_backup(source, destination)
+
+    with zipfile.ZipFile(result.archive) as archive:
+        names = set(archive.namelist())
+        manifest = json.loads(archive.read("manifest.json"))
+        assert "logs/2026-01-01.txt" in names
+        assert not any(item["path"] == "logs/2026-01-01.txt" for item in manifest["skipped"])
+        cleaned = archive.read("logs/2026-01-01.txt").decode("utf-8")
+        assert all(
+            secret not in cleaned
+            for secret in ("BackupSecret91", "PathSecret91", "SecondPathSecret99")
+        )
+        assert "<REDACTED>" in cleaned
+
+
 def test_cancel_during_zip_packaging_keeps_final_archive_unpromoted(tmp_path: Path) -> None:
     source = fixture(tmp_path / "obs")
     destination = tmp_path / "out"

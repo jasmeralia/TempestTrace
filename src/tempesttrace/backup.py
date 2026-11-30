@@ -59,6 +59,10 @@ MAX_TOTAL_SIZE = 512 * 1024 * 1024
 MAX_LOG_FILES = 5
 ALLOWED_PROFILE_SUFFIXES = {".ini", ".json", ".txt"}
 _OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(r"(?i)OBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$")
+_STREAMLABS_TOKEN_SIGNATURE = re.compile(
+    r"(?i)https?://(?:www\.)?streamlabs\.com/(?:widgets/)?[^/?#\s]+/v\d+/"
+    r"(<REDACTED>|(?:(?!https?://)[^/?#\s\"'<>])+)"
+)
 _INDEPENDENT_SECRET_ASSIGNMENT = re.compile(
     rf"(?i)(?<![A-Za-z0-9_.\-\"'])(?=(?P<name>{_SENSITIVE_FREE_NAME})"
     r"[ \t]*[=:][ \t]*(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|`[^`\r\n]*`|"
@@ -388,6 +392,8 @@ def _secret_scan(path: Path) -> bool:  # noqa: PLR0911
         text = read_text_safely(path)
     except OSError, ValueError:
         return True
+    if any(match.group(1) != REDACTED for match in _STREAMLABS_TOKEN_SIGNATURE.finditer(text)):
+        return True
     if re.search(
         r"(?i)https?://(?:(?:www|ptb|canary)\.)?(?:discord|discordapp)\.com/api(?:/v\d+)?/webhooks/\d+/"
         r"[^/?#\s\"'<>]+(?=[?#\s\"'<>]|$)|https?://hooks\.slack\.com/(?:services|workflows|triggers)/(?:[^/?#\s]+/)*"
@@ -566,7 +572,7 @@ def _independent_json_secret(value: object, context: tuple[str, ...] = ()) -> bo
     return False
 
 
-def _independent_secret_scan(text: str) -> bool:  # noqa: PLR0912, PLR0915
+def _independent_secret_scan(text: str) -> bool:  # noqa: PLR0911, PLR0912, PLR0915
     """Fail closed on credential assignments with a scanner independent of redactor patterns."""
     if _is_repeated_redacted_key_log(text) or _is_repeated_redacted_quoted_key_log(text):
         return False
@@ -575,6 +581,23 @@ def _independent_secret_scan(text: str) -> bool:  # noqa: PLR0912, PLR0915
     if _redact_free_text_credential_spans(text, {}) != text:
         return True
     folded_text = text.casefold()
+    for url_match in re.finditer(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://[^\r\n]+", text):
+        url_line = url_match.group(0)
+        path_end = min(
+            (position for delimiter in "?#" if (position := url_line.find(delimiter)) >= 0),
+            default=len(url_line),
+        )
+        for match in _INDEPENDENT_SECRET_ASSIGNMENT.finditer(url_line[:path_end]):
+            name = match.group("name").strip("\\\"'")
+            value = _before_named_parameter(match.group("value").strip())
+            unquoted = _unwrap_signature_value(value)
+            if (
+                _is_sensitive_signature_name(name)
+                and unquoted not in {"", "<REDACTED>"}
+                and _clean_credential_literal(value) != REDACTED
+                and unquoted.casefold() not in {"true", "false", "null", "undefined", "none", "nil"}
+            ):
+                return True
     possible_hotkeys = any(
         token in folded_text
         for token in ('"hotkey"', '"hotkeys"', '"binding"', '"bindings"', "obsbasic.", "keybinding")

@@ -56,7 +56,7 @@ _JSON_OBJECT_START = re.compile(r'\{\s*(?:"|})')
 _JSON_ARRAY_START = re.compile(r'\[\s*(?:"|\[|\{|\]|-|[0-9]|(?:true|false|null)(?=[ \t\r\n,\]]))')
 _JSON_OPENING = re.compile(r"[\{\[]")
 _OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(
-    r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:(?:\r\n|\n|\r(?!\n))[ \t]*)*$"
+    r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:(?>(?:\r\n|\r|\n))[ \t]*)*$"
 )
 _TRAILING_QUOTED_VALUE_DELIMITERS = re.compile(r"(?:\\?[}\])>.,;:!?])*(?:\\?[\"'])?\s*\Z")
 _FREE_NAME = (

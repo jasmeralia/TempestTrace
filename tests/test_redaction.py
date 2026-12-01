@@ -798,6 +798,7 @@ def test_escaped_json_credential_is_harvested() -> None:
 
 def test_redos_patterns_handle_hostile_inputs_promptly() -> None:
     script = r"""
+import time
 from tempesttrace.backup import _OBS_BASIC_HOTKEY_ASSIGNMENT as _backup_hotkey
 from tempesttrace.redaction import _OBS_BASIC_HOTKEY_ASSIGNMENT as _redaction_hotkey
 from tempesttrace.redaction import (
@@ -807,6 +808,10 @@ from tempesttrace.redaction import (
     _redact_escaped_json,
     has_unredacted_embedded_json,
 )
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from tempesttrace import backup
+from tempesttrace.redaction import redact_file_with_secrets
 
 text = r'{\"token\":\"' + (r'\z' * 100000)
 _redact_escaped_json(text, {}, set())
@@ -825,11 +830,47 @@ assert _redaction_hotkey.fullmatch(bare_cr_hotkey) is not None
 crlf_hotkey = "OBSBasic.StartStreaming=" + ("\r\n" * 100000)
 assert _backup_hotkey.fullmatch(crlf_hotkey) is not None
 assert _redaction_hotkey.fullmatch(crlf_hotkey) is not None
+malformed_crlf = "OBSBasic.X=" + ("\r\n" * 40) + "X"
+for pattern in (_backup_hotkey, _redaction_hotkey):
+    started = time.perf_counter()
+    assert pattern.search(malformed_crlf) is None
+    assert time.perf_counter() - started < 2
+
+repeated_obsbasic_alone = "OBSBasic." * 200000
+repeated_obsbasic = repeated_obsbasic_alone + '\n"key"="OBS_KEY_A"\n'
+key_start = repeated_obsbasic.index('"key"')
+for hostile_text, start in (
+    (repeated_obsbasic, key_start),
+    (repeated_obsbasic_alone, len(repeated_obsbasic_alone)),
+):
+    for action in (
+        lambda hostile_text=hostile_text, start=start: backup._is_hotkey_signature_context(
+            hostile_text, start
+        ),
+        lambda hostile_text=hostile_text: backup._independent_secret_scan(hostile_text),
+        lambda hostile_text=hostile_text: _redact_embedded(hostile_text, {}, set()),
+    ):
+        started = time.perf_counter()
+        action()
+        assert time.perf_counter() - started < 20
+    with TemporaryDirectory() as directory:
+        slow_path = Path(directory) / "hostile.txt"
+        slow_path.write_text(hostile_text, encoding="utf-8")
+        for action in (
+            lambda: backup._secret_scan(slow_path),
+            lambda: redact_file_with_secrets(slow_path),
+        ):
+            started = time.perf_counter()
+            action()
+            assert time.perf_counter() - started < 20
+
+dot_heavy_non_url = "a." * 100000
+assert not backup._independent_secret_scan(dot_heavy_non_url)
 """
     subprocess.run(
         [sys.executable, "-c", script],
         check=True,
-        timeout=5,
+        timeout=30,
         cwd=Path(__file__).resolve().parents[1],
         env={
             **{
@@ -923,6 +964,7 @@ def test_url_attached_json_credential_is_redacted_and_detected(tmp_path: Path) -
             '{"access_token" = "Zq7Secret12345"\\"\\}'
         ),
         "https://a.example/#frag https://b.example/api/token=Zq7Secret12345/x",
+        "https://b.example/api/token=Ab12Cd34/Zq7Secret12345",
     ],
 )
 def test_sensitive_url_after_another_url_is_redacted_and_verified(
@@ -937,7 +979,7 @@ def test_sensitive_url_after_another_url_is_redacted_and_verified(
 
     assert "Zq7Secret12345" not in cleaned
     if "/api/token=" in text:
-        assert "/api/token=<REDACTED>/x" in cleaned
+        assert "/api/token=<REDACTED>" in cleaned
     assert not has_unredacted_embedded_json(cleaned)
     assert not _secret_scan(path)
 

@@ -2193,6 +2193,7 @@ def test_quoted_log_credential_fails_backup_verification_if_not_redacted(
             '{"access_token" = "Zq7Secret12345"\\"\\}'
         ),
         "https://a.example/#frag https://b.example/api/token=Zq7Secret12345/x",
+        "https://b.example/api/token=Ab12Cd34/Zq7Secret12345",
     ],
 )
 def test_escaped_json_redaction_keeps_log_in_backup(tmp_path: Path, log_text: str) -> None:

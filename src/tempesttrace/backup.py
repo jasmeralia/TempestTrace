@@ -59,8 +59,11 @@ MAX_TOTAL_SIZE = 512 * 1024 * 1024
 MAX_LOG_FILES = 5
 ALLOWED_PROFILE_SUFFIXES = {".ini", ".json", ".txt"}
 _OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(
-    r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:(?>(?:\r\n|\r|\n))[ \t]*)*$"
+    r"(?i)\bOBSBasic\.[\w.]{1,128}+[ \t]*=[ \t]*(?:(?>(?:\r\n|\r|\n))[ \t]*)*$"
 )
+_OBS_BASIC_MARKER = re.compile(r"(?i)OBSBasic\.")
+_OBS_BASIC_ASSIGNMENT = re.compile(r"(?i)OBSBasic\.[\w.]{1,128}+[ \t]*=")
+_INDEPENDENT_URL_START = re.compile(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]{0,63}+://")
 _STREAMLABS_TOKEN_SIGNATURE = re.compile(
     r"(?i)https?://(?:www\.)?streamlabs\.com/(?:widgets/)?[^/?#\s]+/v\d+/"
     r"(<REDACTED>|(?:(?!https?://)[^/?#\s\"'<>])+)"
@@ -587,7 +590,7 @@ def _independent_secret_scan(text: str) -> bool:  # noqa: PLR0911, PLR0912, PLR0
     if _redact_free_text_credential_spans(text, {}) != text:
         return True
     folded_text = text.casefold()
-    url_starts = list(re.finditer(r"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://", text))
+    url_starts = list(_INDEPENDENT_URL_START.finditer(text)) if "://" in text else []
     for index, url_match in enumerate(url_starts):
         line_end = text.find("\n", url_match.start())
         if line_end < 0:
@@ -603,8 +606,6 @@ def _independent_secret_scan(text: str) -> bool:  # noqa: PLR0911, PLR0912, PLR0
         for match in _INDEPENDENT_SECRET_ASSIGNMENT.finditer(text[url_match.start() : path_end]):
             name = match.group("name").strip("\\\"'")
             value = match.group("value").strip()
-            if not value.startswith(('"', "'", "`", "\\")):
-                value = value.split("/", 1)[0]
             value = _before_named_parameter(value)
             unquoted = _unwrap_signature_value(value)
             if (
@@ -808,12 +809,16 @@ def _independent_header_value_redacted(value: object) -> bool:
 def _is_hotkey_signature_context(text: str, start: int) -> bool:
     line_start = text.rfind("\n", 0, start) + 1
     prefix = text[line_start:start]
-    if _OBS_BASIC_HOTKEY_ASSIGNMENT.search(prefix):
+    last_obsbasic = _last_obsbasic_marker(prefix)
+    if last_obsbasic >= 0 and _OBS_BASIC_HOTKEY_ASSIGNMENT.fullmatch(prefix[last_obsbasic:]):
         return True
     preceding = text[:start]
-    assignments = list(re.finditer(r"(?i)OBSBasic\.[\w.]+[ \t]*=", preceding))
-    if assignments:
-        between = preceding[assignments[-1].end() :]
+    last_obsbasic = _last_obsbasic_marker(preceding)
+    assignment = (
+        _OBS_BASIC_ASSIGNMENT.match(preceding, last_obsbasic) if last_obsbasic >= 0 else None
+    )
+    if assignment is not None:
+        between = preceding[assignment.end() :]
         between = re.sub(r"(?m)^[ \t]*(?:#|;|//)[^\r\n]*", "", between)
         between = re.sub(r"/\*[\s\S]*?(?:\*/|$)", "", between)
         if re.fullmatch(r"\s*\{\s*", between):
@@ -830,6 +835,14 @@ def _is_hotkey_signature_context(text: str, start: int) -> bool:
         if "}" not in between and '"settings"' not in between and "'settings'" not in between:
             return True
     return False
+
+
+def _last_obsbasic_marker(text: str) -> int:
+    """Return the final OBSBasic marker offset in one case-insensitive scan."""
+    last = -1
+    for match in _OBS_BASIC_MARKER.finditer(text):
+        last = match.start()
+    return last
 
 
 def _unwrap_signature_value(value: str) -> str:

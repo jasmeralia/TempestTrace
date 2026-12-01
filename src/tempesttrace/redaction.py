@@ -56,7 +56,7 @@ _JSON_OBJECT_START = re.compile(r'\{\s*(?:"|})')
 _JSON_ARRAY_START = re.compile(r'\[\s*(?:"|\[|\{|\]|-|[0-9]|(?:true|false|null)(?=[ \t\r\n,\]]))')
 _JSON_OPENING = re.compile(r"[\{\[]")
 _OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(
-    r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:(?>(?:\r\n|\r|\n))[ \t]*)*$"
+    r"(?i)\bOBSBasic\.[\w.]{1,128}+[ \t]*=[ \t]*(?:(?>(?:\r\n|\r|\n))[ \t]*)*$"
 )
 _TRAILING_QUOTED_VALUE_DELIMITERS = re.compile(r"(?:\\?[}\])>.,;:!?])*(?:\\?[\"'])?\s*\Z")
 _FREE_NAME = (
@@ -557,8 +557,7 @@ def _is_redacted_embedded_value(value: str) -> bool:
 def _is_redacted_url_path_value(value: str) -> bool:
     if value.startswith(('"', "'", "`", "\\")):
         return _is_redacted_embedded_value(value)
-    path_value, _separator, _remainder = value.partition("/")
-    return _is_redacted_embedded_value(path_value)
+    return _is_redacted_embedded_value(value)
 
 
 def _cookie_pair_promotable(name: str, value: str) -> bool:
@@ -2673,13 +2672,14 @@ def _strong_embedded_secrets(text: str) -> set[str]:  # noqa: PLR0912
                     for literal in _credential_literal_candidates(value)
                     if _promotable_free_text(literal)
                 )
-    for match in _URL_USERINFO.finditer(text):
-        if (
-            _userinfo_candidate(match)
-            and match.group(3) != f"{REDACTED}@"
-            and not _never_promote_literal(match.group(3)[:-1])
-        ):
-            values.update(_credential_literal_candidates(match.group(3)[:-1]))
+    if "://" in text:
+        for match in _URL_USERINFO.finditer(text):
+            if (
+                _userinfo_candidate(match)
+                and match.group(3) != f"{REDACTED}@"
+                and not _never_promote_literal(match.group(3)[:-1])
+            ):
+                values.update(_credential_literal_candidates(match.group(3)[:-1]))
     for _start, _end, value, context in _json_fragments(text):
         values.update(_strong_credential_values(value, context))
     return {literal for literal in values if not _never_promote_literal(literal)}
@@ -3220,12 +3220,6 @@ def _redact_embedded(  # noqa: PLR0912, PLR0915
                 replacement = replace_log(match, _LOG_PATTERNS[0])
                 original = match.group(1) + match.group(2)
                 if replacement != original:
-                    raw_value = match.group(2)
-                    if not raw_value.startswith(('"', "'", "`", "\\")) and "/" in raw_value:
-                        path_value, separator, remainder = raw_value.partition("/")
-                        replacement = (
-                            match.group(1) + _quoted_redacted(path_value) + separator + remainder
-                        )
                     url_replacements.append(
                         (
                             path_start + match.start(1),

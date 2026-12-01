@@ -222,8 +222,11 @@ verification.
 Credential assignments embedded in URL path segments are redacted and verified, even
 when another URL appears earlier on the same log line. Streamlabs widget token
 verification scans each URL independently and accepts benign placeholder values. When
-redacting escaped credential values, preserve their closing quote and delimiter run;
-verification accepts the exact redaction marker followed by that closing syntax.
+redacting a credential assignment in a URL path, redact the remainder of the path too:
+slashes can be part of credentials, so retaining a suffix could expose part of a token.
+This can remove later route segments from diagnostic URLs. When redacting escaped
+credential values, preserve their closing quote and delimiter run; verification accepts
+the exact redaction marker followed by that closing syntax.
 
 Header arrays represented as name/value objects redact and harvest the sibling value
 when the name is sensitive; unrelated pairs remain untouched. Pair aliases are matched

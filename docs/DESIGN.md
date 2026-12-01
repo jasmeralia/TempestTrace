@@ -107,7 +107,7 @@ diagnostic line. Maintain a versioned field/path rule list and fixtures taken fr
 synthetic OBS data; never commit Rin's real configuration or log samples.
 For cross-file literal scans, first redact every collected file and gather eligible
 credential literals, then scrub and verify every staged file before promotion. The
-redaction rules are versioned (currently version 26). Free-text assignments, URL query
+redaction rules are versioned (currently version 27). Free-text assignments, URL query
 and fragment values, CLI arguments, and next-line credentials are promoted only when
 they look like key material (at least eight characters and containing a digit or
 non-letter). Authorization and Proxy-Authorization credential tokens after a
@@ -218,6 +218,15 @@ Sensitive URL fragment parameter values and StreamElements, Discord, and Slack w
 tokens are harvested for cross-file scrubbing, along with existing Streamlabs tokens.
 Escaped quoted JSON values in logs are unwrapped consistently by redaction and
 verification.
+
+Credential assignments embedded in URL path segments are redacted and verified, even
+when another URL appears earlier on the same log line. Streamlabs widget token
+verification scans each URL independently and accepts benign placeholder values. When
+redacting a credential assignment in a URL path, redact the remainder of the path too:
+slashes can be part of credentials, so retaining a suffix could expose part of a token.
+This can remove later route segments from diagnostic URLs. When redacting escaped
+credential values, preserve their closing quote and delimiter run; verification accepts
+the exact redaction marker followed by that closing syntax.
 
 Header arrays represented as name/value objects redact and harvest the sibling value
 when the name is sensitive; unrelated pairs remain untouched. Pair aliases are matched

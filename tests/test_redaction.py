@@ -1,6 +1,9 @@
 import json
+import os
 import random
 import re
+import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -20,13 +23,16 @@ from tempesttrace.redaction import (
     _compiled_local_literals,
     _credential_literal_candidates,
     _embedded_secrets,
+    _escaped_json_object_spans,
     _free_text_credential_spans,
     _is_sensitive_key,
     _json_fragments,
+    _protect_escaped_json,
     _redact_embedded,
     _redact_escaped_json,
     _redact_object,
     _scrub_text,
+    _split_quoted_value_delimiters,
     _strong_embedded_secrets,
     has_unredacted_embedded_json,
     has_unredacted_fields,
@@ -658,8 +664,8 @@ def backup_secret_scan(path: Path) -> bool:
     return _secret_scan(path)
 
 
-def test_rule_version_is_twenty_six_after_rule_update() -> None:
-    assert RULE_VERSION == 26
+def test_rule_version_is_twenty_seven_after_rule_update() -> None:
+    assert RULE_VERSION == 27
 
 
 @pytest.mark.parametrize(
@@ -788,6 +794,223 @@ def test_long_literal_compilation_scales_across_credential_lengths() -> None:
 
 def test_escaped_json_credential_is_harvested() -> None:
     assert "s3cret99xxK" in _embedded_secrets('Console: "{\\"token\\":\\"s3cret99xxK\\"}"')
+
+
+def test_redos_patterns_handle_hostile_inputs_promptly() -> None:
+    script = r"""
+import time
+from tempesttrace.backup import _OBS_BASIC_HOTKEY_ASSIGNMENT as _backup_hotkey
+from tempesttrace.redaction import _OBS_BASIC_HOTKEY_ASSIGNMENT as _redaction_hotkey
+from tempesttrace.redaction import (
+    _escaped_json_object_spans,
+    _protect_escaped_json,
+    _redact_embedded,
+    _redact_escaped_json,
+    has_unredacted_embedded_json,
+)
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from tempesttrace import backup
+from tempesttrace.redaction import redact_file_with_secrets
+
+text = r'{\"token\":\"' + (r'\z' * 100000)
+_redact_escaped_json(text, {}, set())
+_protect_escaped_json(text, {}, set())
+unclosed_escaped_objects = r'\"{' + (r'\{' * 100000)
+_escaped_json_object_spans(unclosed_escaped_objects)
+dot_heavy_non_url = "token " + ("a." * 100000)
+_redact_embedded(dot_heavy_non_url, {}, set())
+has_unredacted_embedded_json(dot_heavy_non_url)
+newline_heavy = "OBSBasic.StartStreaming=" + ("\n" * 100000)
+assert _backup_hotkey.fullmatch(newline_heavy) is not None
+assert _redaction_hotkey.fullmatch(newline_heavy) is not None
+bare_cr_hotkey = "OBSBasic.StartStreaming=" + ("\r" * 100000)
+assert _backup_hotkey.fullmatch(bare_cr_hotkey) is not None
+assert _redaction_hotkey.fullmatch(bare_cr_hotkey) is not None
+crlf_hotkey = "OBSBasic.StartStreaming=" + ("\r\n" * 100000)
+assert _backup_hotkey.fullmatch(crlf_hotkey) is not None
+assert _redaction_hotkey.fullmatch(crlf_hotkey) is not None
+malformed_crlf = "OBSBasic.X=" + ("\r\n" * 40) + "X"
+for pattern in (_backup_hotkey, _redaction_hotkey):
+    started = time.perf_counter()
+    assert pattern.search(malformed_crlf) is None
+    assert time.perf_counter() - started < 2
+
+repeated_obsbasic_alone = "OBSBasic." * 200000
+repeated_obsbasic = repeated_obsbasic_alone + '\n"key"="OBS_KEY_A"\n'
+key_start = repeated_obsbasic.index('"key"')
+for hostile_text, start in (
+    (repeated_obsbasic, key_start),
+    (repeated_obsbasic_alone, len(repeated_obsbasic_alone)),
+):
+    for action in (
+        lambda hostile_text=hostile_text, start=start: backup._is_hotkey_signature_context(
+            hostile_text, start
+        ),
+        lambda hostile_text=hostile_text: backup._independent_secret_scan(hostile_text),
+        lambda hostile_text=hostile_text: _redact_embedded(hostile_text, {}, set()),
+    ):
+        started = time.perf_counter()
+        action()
+        assert time.perf_counter() - started < 20
+    with TemporaryDirectory() as directory:
+        slow_path = Path(directory) / "hostile.txt"
+        slow_path.write_text(hostile_text, encoding="utf-8")
+        for action in (
+            lambda: backup._secret_scan(slow_path),
+            lambda: redact_file_with_secrets(slow_path),
+        ):
+            started = time.perf_counter()
+            action()
+            assert time.perf_counter() - started < 20
+
+dot_heavy_non_url = "a." * 100000
+assert not backup._independent_secret_scan(dot_heavy_non_url)
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        timeout=30,
+        cwd=Path(__file__).resolve().parents[1],
+        env={
+            **{
+                name: os.environ[name]
+                for name in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+                if name in os.environ
+            },
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_streamlabs_token_matching_requires_the_exact_host() -> None:
+    text = "https://evilstreamlabs.com/widgets/alert-box/v3/NOT_A_TOKEN"
+
+    assert "NOT_A_TOKEN" not in _embedded_secrets(text)
+    assert _redact_embedded(text, {}, set()) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            r"{\"token\":\"EscapedTailSecret123\"\}\"",
+            r"{\"token\":\"<REDACTED>\"\}\"",
+        ),
+        (
+            r"token=\"EscapedTailSecret123\"}\"",
+            r"token=\"<REDACTED>\"}\"",
+        ),
+    ],
+)
+def test_redaction_preserves_closing_delimiters_after_escaped_secret(
+    tmp_path: Path, text: str, expected: str
+) -> None:
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+
+    redact_file_with_secrets(path)
+
+    cleaned = path.read_text(encoding="utf-8")
+    assert cleaned == expected
+    assert "EscapedTailSecret123" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"{\"token\":\"X\"\}\"",
+        r"token=\"X\"}\"",
+        r'msg="token=\"X\""',
+    ],
+)
+def test_redacted_escaped_assignment_with_closing_delimiters_passes_verifier(text: str) -> None:
+    cleaned = _redact_embedded(text, {}, set())
+
+    assert "X" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+
+
+def test_escaped_json_scanner_handles_escaped_opening_and_plain_braces() -> None:
+    assert _escaped_json_object_spans(r"\{plain}") == [(1, 8)]
+    plain_braces = r"\"{plain}"
+
+    assert _redact_escaped_json(plain_braces, {}, set()) == plain_braces
+    assert _protect_escaped_json(plain_braces, {}, set()) == (plain_braces, {})
+
+
+def test_url_attached_json_credential_is_redacted_and_detected(tmp_path: Path) -> None:
+    text = 'https://streamlabs.com/widgets/alert-box/v3/{"access_token" = "PathSecret91"\\"\\}'
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+    assert _secret_scan(path)
+
+    cleaned = _redact_embedded(text, {}, set())
+    path.write_text(cleaned, encoding="utf-8")
+
+    assert "PathSecret91" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+    assert not _secret_scan(path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        (
+            "https://a.example/?q=1 https://streamlabs.com/widgets/alert-box/v3/"
+            '{"access_token" = "Zq7Secret12345"\\"\\}'
+        ),
+        "https://a.example/#frag https://b.example/api/token=Zq7Secret12345/x",
+        "https://b.example/api/token=Ab12Cd34/Zq7Secret12345",
+    ],
+)
+def test_sensitive_url_after_another_url_is_redacted_and_verified(
+    tmp_path: Path, text: str
+) -> None:
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+    assert _secret_scan(path)
+
+    cleaned = _redact_embedded(text, {}, set())
+    path.write_text(cleaned, encoding="utf-8")
+
+    assert "Zq7Secret12345" not in cleaned
+    if "/api/token=" in text:
+        assert "/api/token=<REDACTED>" in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+    assert not _secret_scan(path)
+
+
+def test_back_to_back_streamlabs_urls_both_tokens_are_redacted_and_detected(
+    tmp_path: Path,
+) -> None:
+    text = r"https://streamlabs.com/widgets/alert-box/v3/)\}https://streamlabs.com/widgets/alert-box/v3/SecondPathSecret99"
+    path = tmp_path / "current.txt"
+    path.write_text(text, encoding="utf-8")
+    assert _secret_scan(path)
+
+    cleaned = _redact_embedded(text, {}, set())
+    path.write_text(cleaned, encoding="utf-8")
+
+    assert "SecondPathSecret99" not in cleaned
+    assert not has_unredacted_embedded_json(cleaned)
+    assert not _secret_scan(path)
+
+
+def test_streamlabs_benign_token_placeholder_is_not_treated_as_secret(tmp_path: Path) -> None:
+    path = tmp_path / "current.txt"
+    path.write_text("see https://streamlabs.com/widgets/v1/none here", encoding="utf-8")
+
+    assert not _secret_scan(path)
+
+
+def test_quoted_value_with_inner_quote_continues_delimiter_scan() -> None:
+    value = '"Inner"QuoteSecret99 still value"tail'
+
+    assert _split_quoted_value_delimiters(value) == (value, "")
 
 
 def test_escaped_json_scan_skips_plain_json_logs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3011,8 +3234,8 @@ def test_empty_sensitive_ini_does_not_swallow_assignments(tmp_path: Path) -> Non
     assert "[Accessibility]" in cleaned and "ExpireTime=1790000000" in cleaned
 
 
-def test_rule_version_is_twenty_six() -> None:
-    assert RULE_VERSION == 26
+def test_rule_version_is_twenty_seven() -> None:
+    assert RULE_VERSION == 27
 
 
 def test_embedded_webhook_bracket_pairs_redact_and_harvest() -> None:

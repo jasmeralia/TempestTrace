@@ -822,6 +822,9 @@ assert _redaction_hotkey.fullmatch(newline_heavy) is not None
 bare_cr_hotkey = "OBSBasic.StartStreaming=" + ("\r" * 100000)
 assert _backup_hotkey.fullmatch(bare_cr_hotkey) is not None
 assert _redaction_hotkey.fullmatch(bare_cr_hotkey) is not None
+crlf_hotkey = "OBSBasic.StartStreaming=" + ("\r\n" * 100000)
+assert _backup_hotkey.fullmatch(crlf_hotkey) is not None
+assert _redaction_hotkey.fullmatch(crlf_hotkey) is not None
 """
     subprocess.run(
         [sys.executable, "-c", script],

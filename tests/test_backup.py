@@ -1927,7 +1927,8 @@ def test_hotkey_context_handles_many_blank_lines_promptly() -> None:
 def test_changed_hotkey_patterns_handle_hundred_thousand_newlines_promptly() -> None:
     newlines = "OBSBasic.StartStreaming=" + ("\n" * 100_000)
     bare_cr = "OBSBasic.StartStreaming=" + ("\r" * 100_000)
-    for text in (newlines, bare_cr):
+    crlf = "OBSBasic.StartStreaming=" + ("\r\n" * 100_000)
+    for text in (newlines, bare_cr, crlf):
         assert backup._OBS_BASIC_HOTKEY_ASSIGNMENT.fullmatch(text) is not None
         _run_with_safety_ceiling(
             lambda text=text: backup._OBS_BASIC_HOTKEY_ASSIGNMENT.fullmatch(text), 2.0

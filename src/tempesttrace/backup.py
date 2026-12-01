@@ -59,7 +59,7 @@ MAX_TOTAL_SIZE = 512 * 1024 * 1024
 MAX_LOG_FILES = 5
 ALLOWED_PROFILE_SUFFIXES = {".ini", ".json", ".txt"}
 _OBS_BASIC_HOTKEY_ASSIGNMENT = re.compile(
-    r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:(?:\r\n|\r|\n)[ \t]*)*$"
+    r"(?i)\bOBSBasic\.[\w.]+[ \t]*=[ \t]*(?:(?:\r\n|\n|\r(?!\n))[ \t]*)*$"
 )
 _STREAMLABS_TOKEN_SIGNATURE = re.compile(
     r"(?i)https?://(?:www\.)?streamlabs\.com/(?:widgets/)?[^/?#\s]+/v\d+/"

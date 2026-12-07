@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import statistics
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,16 @@ def _minimum_elapsed(action, repeats: int = 2) -> float:
         action()
         samples.append(time.perf_counter() - started)
     return min(samples)
+
+
+def _median_elapsed(action, repeats: int = 5) -> float:
+    action()
+    samples = []
+    for _ in range(repeats):
+        started = time.perf_counter()
+        action()
+        samples.append(time.perf_counter() - started)
+    return statistics.median(samples)
 
 
 def fixture(root: Path) -> Path:
@@ -1673,11 +1684,8 @@ def test_dense_quoted_key_verification_is_linear(tmp_path: Path) -> None:
         backup.redact_file_with_secrets(path)
         assert not backup._secret_scan(path)
 
-    small = _minimum_elapsed(lambda: redact_and_verify(12000))
-    large = _minimum_elapsed(lambda: redact_and_verify(24000))
-    if large / max(small, 0.001) >= 3.2:
-        small = min(small, _minimum_elapsed(lambda: redact_and_verify(12000), repeats=1))
-        large = min(large, _minimum_elapsed(lambda: redact_and_verify(24000), repeats=1))
+    small = _median_elapsed(lambda: redact_and_verify(12000))
+    large = _median_elapsed(lambda: redact_and_verify(24000))
     assert large / max(small, 0.001) < 3.2
     assert large < 10.0
 
@@ -2620,13 +2628,8 @@ def test_long_header_pair_key_name_scales_linearly(tmp_path: Path) -> None:
         path.write_text(json.dumps({"key": "a-" * size, "value": "x"}), encoding="ascii")
         assert backup._secret_scan(path)
 
-    def minimum(size: int, repeats: int = 2) -> float:
-        return _minimum_elapsed(lambda: scan(size), repeats)
-
-    small = minimum(8000)
-    large = minimum(16000)
-    if large / max(small, 0.001) >= 3.2:
-        large = min(large, minimum(16000, repeats=1))
+    small = _median_elapsed(lambda: scan(32000))
+    large = _median_elapsed(lambda: scan(64000))
     assert large / max(small, 0.001) < 3.2
     assert large < max(8 * small, 10.0)
 

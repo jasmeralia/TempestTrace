@@ -768,10 +768,10 @@ def _independent_header_value_redacted(value: object) -> bool:
 def _is_hotkey_signature_context(text: str, start: int) -> bool:
     line_start = text.rfind("\n", 0, start) + 1
     prefix = text[line_start:start]
-    if re.search(r"(?i)OBSBasic\.[\w.]+\s*=\s*(?:\r?\n\s*)*$", prefix):
+    if re.search(r"(?i)OBSBasic\.[\w.]+[ \t]*=[ \t]*(?:\r?\n[ \t]*)*$", prefix):
         return True
     preceding = text[:start]
-    assignments = list(re.finditer(r"(?i)OBSBasic\.[\w.]+\s*=", preceding))
+    assignments = list(re.finditer(r"(?i)OBSBasic\.[\w.]+[ \t]*=", preceding))
     if assignments:
         between = preceding[assignments[-1].end() :]
         between = re.sub(r"(?m)^\s*(?:#|;|//)[^\r\n]*", "", between)

@@ -11,8 +11,12 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -36,6 +40,202 @@ _USB_SERIAL_RE = re.compile(
 _PNP_RE = re.compile(r"@device:(?:pnp|sw):[^\s\"']+", re.I)
 _DISPLAY_RE = re.compile(r"\\\\\?\\DISPLAY#[^\s\"']+", re.I)
 _MAX_INSPECT_BYTES = 16 * 1024 * 1024
+_WINDOWS_USB_ID_RE = re.compile(
+    r"^USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})(?:&MI_([0-9A-F]{2}))?\\([^\\]+)$",
+    re.I,
+)
+_POWERSHELL_CAMERA_QUERY = (
+    "$ErrorActionPreference='Stop'; "
+    "Get-CimInstance Win32_PnPEntity | "
+    "Where-Object { $_.Present -and $_.PNPClass -in @('Camera','Image') "
+    "-and $_.PNPDeviceID -match '^USB\\\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' } | "
+    "Select-Object -ExpandProperty PNPDeviceID | ConvertTo-Json -Compress"
+)
+
+
+def _inventory_result(
+    execution_environment: str,
+    host_os: str,
+    status: str,
+    devices: list[dict[str, Any]],
+    reason: str | None = None,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "execution_environment": execution_environment,
+        "host_os": host_os,
+        "status": status,
+        "devices": devices,
+    }
+    if reason is not None:
+        report["reason"] = reason
+    return report
+
+
+def _mark_usb_twins(devices: list[dict[str, Any]], identities: list[tuple[str, str]]) -> None:
+    """Mark same-model cameras whose hidden instance values differ."""
+    groups: dict[str, list[int]] = {}
+    for index, (model, _instance) in enumerate(identities):
+        groups.setdefault(model, []).append(index)
+    for indices in groups.values():
+        if len(indices) > 1 and len({identities[index][1] for index in indices}) > 1:
+            for index in indices:
+                devices[index]["differs_only_by_instance_or_serial"] = True
+
+
+def _windows_usb_inventory(
+    execution_environment: str,
+    powershell_path: str | None,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> dict[str, Any]:
+    if not powershell_path:
+        return _inventory_result(
+            execution_environment, "windows", "unavailable", [], "powershell_unavailable"
+        )
+    try:
+        result = runner(
+            [
+                powershell_path,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _POWERSHELL_CAMERA_QUERY,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ValueError
+        raw_ids = json.loads(result.stdout or "[]")
+    except OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError:
+        return _inventory_result(
+            execution_environment, "windows", "unavailable", [], "windows_pnp_query_failed"
+        )
+    if raw_ids is None:
+        raw_ids = []
+    elif isinstance(raw_ids, (str, dict)):
+        raw_ids = [raw_ids]
+    if not isinstance(raw_ids, list):
+        return _inventory_result(
+            execution_environment, "windows", "unavailable", [], "windows_pnp_query_failed"
+        )
+    devices: list[dict[str, Any]] = []
+    identities: list[tuple[str, str]] = []
+    for record in raw_ids:
+        raw_id = record.get("PNPDeviceID") if isinstance(record, dict) else record
+        if not isinstance(raw_id, str):
+            continue
+        match = _WINDOWS_USB_ID_RE.fullmatch(raw_id)
+        if match is None:
+            continue
+        vendor, product, interface, instance = match.groups()
+        model = f"{vendor.upper()}:{product.upper()}:{interface or ''}"
+        identities.append((model, instance))
+        device: dict[str, Any] = {
+            "vid_pid": "VID_HHHH&PID_HHHH",
+            "instance": {"length": len(instance), "character_class": character_classes(instance)},
+        }
+        if interface is not None:
+            device["interface"] = "MI_HH"
+        devices.append(device)
+    _mark_usb_twins(devices, identities)
+    return _inventory_result(
+        execution_environment, "windows", "ok" if devices else "no_devices", devices
+    )
+
+
+def _linux_usb_inventory(sysfs_root: Path, execution_environment: str) -> dict[str, Any]:
+    video_root = sysfs_root / "class" / "video4linux"
+    try:
+        video_nodes = sorted(video_root.glob("video*"))
+    except OSError:
+        video_nodes = []
+    if not video_root.is_dir():
+        return _inventory_result(
+            execution_environment, "linux", "unavailable", [], "video4linux_sysfs_unavailable"
+        )
+    devices: list[dict[str, Any]] = []
+    identities: list[tuple[str, str]] = []
+    seen: set[Path] = set()
+    for node in video_nodes:
+        try:
+            current = (node / "device").resolve(strict=True)
+            usb_device: Path | None = None
+            for candidate in (current, *current.parents):
+                if (candidate / "idVendor").is_file() and (candidate / "idProduct").is_file():
+                    usb_device = candidate
+                    break
+            if usb_device is None or usb_device in seen:
+                continue
+            vendor = (usb_device / "idVendor").read_text(encoding="ascii").strip()
+            product = (usb_device / "idProduct").read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{4}", vendor) or not re.fullmatch(
+                r"[0-9a-fA-F]{4}", product
+            ):
+                continue
+            serial_path = usb_device / "serial"
+            serial = (
+                serial_path.read_text(encoding="utf-8", errors="replace").strip()
+                if serial_path.exists()
+                else ""
+            )
+        except OSError:
+            continue
+        seen.add(usb_device)
+        instance_identity = serial or str(usb_device)
+        identities.append((f"{vendor.lower()}:{product.lower()}", instance_identity))
+        match = re.fullmatch(r"video(\d+)", node.name)
+        device = {
+            "vid_pid": "VID_HHHH&PID_HHHH",
+            "device_node": f"/dev/video<{match.group(1)}>" if match else "/dev/video<N>",
+            "serial": {"length": len(serial), "character_class": character_classes(serial)},
+        }
+        devices.append(device)
+    _mark_usb_twins(devices, identities)
+    return _inventory_result(
+        execution_environment, "linux", "ok" if devices else "no_devices", devices
+    )
+
+
+def capture_usb_inventory(  # noqa: PLR0913 -- injection points keep OS queries testable without hardware
+    platform: str | None = None,
+    *,
+    sysfs_root: str | Path = "/sys",
+    environ: Mapping[str, str] | None = None,
+    is_wsl: bool | None = None,
+    powershell_path: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Capture camera USB ID shapes through the native OS device interface.
+
+    Hardware IDs, serials, device names, and manufacturer strings are used only
+    internally to compare devices; only masked identifiers and scalar shapes escape.
+    """
+    current_platform = (platform or sys.platform).lower()
+    environment = os.environ if environ is None else environ
+    windows = current_platform.startswith("win")
+    linux = current_platform.startswith("linux")
+    if is_wsl is None:
+        is_wsl = linux and bool(
+            environment.get("WSL_INTEROP") or environment.get("WSL_DISTRO_NAME")
+        )
+    run = subprocess.run if runner is None else runner
+    if windows:
+        selected_powershell = (
+            powershell_path or shutil.which("powershell.exe") or shutil.which("powershell")
+        )
+        return _windows_usb_inventory("native", selected_powershell, run)
+    if linux and is_wsl:
+        selected_powershell = powershell_path or shutil.which("powershell.exe")
+        if selected_powershell:
+            return _windows_usb_inventory("wsl", selected_powershell, run)
+        return _inventory_result(
+            "wsl", "windows", "unavailable", [], "windows_host_query_unavailable"
+        )
+    if linux:
+        return _linux_usb_inventory(Path(sysfs_root), "native")
+    return _inventory_result("native", "unknown", "unavailable", [], "unsupported_platform")
 
 
 class _CasePreservingConfigParser(configparser.ConfigParser):

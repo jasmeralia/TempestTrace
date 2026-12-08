@@ -21,9 +21,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-        from tempesttrace.shape_capture import capture_tree  # noqa: PLC0415
+        from tempesttrace.shape_capture import capture_tree, capture_usb_inventory  # noqa: PLC0415
 
         report = capture_tree(args.path)
+        report["usb_inventory"] = capture_usb_inventory()
     except (OSError, ValueError) as error:
         parser.error(str(error))
     json.dump(report, sys.stdout, indent=2, ensure_ascii=False)

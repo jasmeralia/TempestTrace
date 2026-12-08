@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tempesttrace.shape_capture import capture_tree, describe_scalar
+from tempesttrace.shape_capture import capture_tree, capture_usb_inventory, describe_scalar
 
 
 def test_capture_reports_json_shapes_without_values_and_describes_urls() -> None:
@@ -184,3 +184,137 @@ def test_cli_rejects_missing_capture_root(tmp_path: Path) -> None:
 
     assert result.returncode == 2
     assert "capture root must be an existing" in result.stderr
+
+
+def test_linux_usb_inventory_reports_shapes_and_keeps_camera_serials_private(
+    tmp_path: Path,
+) -> None:
+    sysfs = tmp_path / "sys"
+    devices = [
+        ("1-2", "SERIAL-ALPHA-001"),
+        ("1-3", "SERIAL-BRAVO-002"),
+    ]
+    for index, (port, serial) in enumerate(devices):
+        usb = sysfs / "devices/platform/usb" / port
+        interface = usb / f"{port}:1.0"
+        video = sysfs / f"devices/platform/usb/{port}/{port}:1.0/video4linux/video{index}"
+        interface.mkdir(parents=True)
+        video.mkdir(parents=True)
+        (usb / "idVendor").write_text("1abc\n", encoding="ascii")
+        (usb / "idProduct").write_text("00de\n", encoding="ascii")
+        (usb / "serial").write_text(serial + "\n", encoding="ascii")
+        node = sysfs / f"class/video4linux/video{index}"
+        node.mkdir(parents=True)
+        (node / "device").symlink_to(interface)
+
+    report = capture_usb_inventory(platform="linux", sysfs_root=sysfs, environ={}, is_wsl=False)
+    serialized = json.dumps(report)
+
+    assert report["status"] == "ok"
+    assert report["host_os"] == "linux"
+    assert len(report["devices"]) == 2
+    assert all(device["vid_pid"] == "VID_HHHH&PID_HHHH" for device in report["devices"])
+    assert all(device["differs_only_by_instance_or_serial"] for device in report["devices"])
+    assert "SERIAL-ALPHA-001" not in serialized
+    assert "SERIAL-BRAVO-002" not in serialized
+    assert "1abc" not in serialized
+    assert "00de" not in serialized
+
+
+def test_windows_usb_inventory_masks_pnp_instance_ids() -> None:
+    pnp_ids = [
+        r"USB\VID_1ABC&PID_00DE\CAMERA-SERIAL-ALPHA",
+        r"USB\VID_1ABC&PID_00DE\CAMERA-SERIAL-BRAVO",
+    ]
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert "powershell.exe" in command[0].lower()
+        assert kwargs["capture_output"] is True
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps([{"PNPDeviceID": value} for value in pnp_ids]),
+            stderr="",
+        )
+
+    report = capture_usb_inventory(
+        platform="win32", powershell_path="powershell.exe", runner=fake_run
+    )
+    serialized = json.dumps(report)
+
+    assert report["status"] == "ok"
+    assert report["host_os"] == "windows"
+    assert len(report["devices"]) == 2
+    assert all(device["vid_pid"] == "VID_HHHH&PID_HHHH" for device in report["devices"])
+    assert all(device["differs_only_by_instance_or_serial"] for device in report["devices"])
+    assert all("CAMERA-SERIAL" not in serialized for _ in pnp_ids)
+    assert "1ABC" not in serialized
+    assert "00DE" not in serialized
+
+
+def test_wsl_uses_windows_pnp_inventory_instead_of_linux_sysfs(tmp_path: Path) -> None:
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps({"PNPDeviceID": r"USB\VID_1ABC&PID_00DE\HOST-CAMERA"}),
+            stderr="",
+        )
+
+    report = capture_usb_inventory(
+        platform="linux",
+        sysfs_root=tmp_path / "empty-sys",
+        environ={"WSL_INTEROP": "/run/WSL/interop"},
+        powershell_path="powershell.exe",
+        runner=fake_run,
+    )
+
+    assert report["execution_environment"] == "wsl"
+    assert report["host_os"] == "windows"
+    assert report["devices"][0]["vid_pid"] == "VID_HHHH&PID_HHHH"
+    assert "HOST-CAMERA" not in json.dumps(report)
+
+
+def test_wsl_reports_unavailable_when_windows_interop_is_missing(monkeypatch) -> None:
+    monkeypatch.setattr("tempesttrace.shape_capture.shutil.which", lambda _name: None)
+    report = capture_usb_inventory(
+        platform="linux", environ={"WSL_DISTRO_NAME": "Ubuntu"}, powershell_path=""
+    )
+
+    assert report == {
+        "execution_environment": "wsl",
+        "host_os": "windows",
+        "status": "unavailable",
+        "reason": "windows_host_query_unavailable",
+        "devices": [],
+    }
+
+
+def test_windows_inventory_skips_non_usb_pnp_ids() -> None:
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            command, 0, stdout=json.dumps(["PCI\\VEN_1234&DEV_5678\\DEVICE"]), stderr=""
+        )
+
+    report = capture_usb_inventory(
+        platform="win32", powershell_path="powershell.exe", runner=fake_run
+    )
+
+    assert report["status"] == "no_devices"
+    assert report["devices"] == []
+
+
+def test_linux_usb_inventory_reports_no_devices_without_echoing_sysfs_errors(
+    tmp_path: Path,
+) -> None:
+    report = capture_usb_inventory(
+        platform="linux", sysfs_root=tmp_path / "missing-sysfs", environ={}, is_wsl=False
+    )
+
+    assert report == {
+        "execution_environment": "native",
+        "host_os": "linux",
+        "status": "unavailable",
+        "reason": "video4linux_sysfs_unavailable",
+        "devices": [],
+    }

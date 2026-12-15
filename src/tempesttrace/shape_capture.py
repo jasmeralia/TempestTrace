@@ -42,6 +42,22 @@ _USB_SERIAL_RE = re.compile(
 _PNP_RE = re.compile(r"@device:(?:pnp|sw):[^\s\"']+", re.I)
 _DISPLAY_RE = re.compile(r"\\\\\?\\DISPLAY#[^\s\"']+", re.I)
 _MAX_INSPECT_BYTES = 16 * 1024 * 1024
+_TYPE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_FINGERPRINT_MIN_LENGTH = 12
+_CACHE_DIRECTORY_NAMES = frozenset(
+    {
+        "cache",
+        "code cache",
+        "gpucache",
+        "grshadercache",
+        "shadercache",
+        "dawngraphitecache",
+        "dawnwebgpucache",
+        "component_crx_cache",
+        "cachestorage",
+        "scriptcache",
+    }
+)
 _WINDOWS_USB_ID_RE = re.compile(
     r"^USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})(?:&MI_([0-9A-F]{2}))?\\([^\\]+)$",
     re.I,
@@ -58,6 +74,17 @@ _POWERSHELL_CAMERA_QUERY = (
 def _fingerprint(value: str) -> str:
     """Return a stable, non-reversible identifier for a device instance."""
     return hashlib.sha256(value.casefold().encode("utf-8")).hexdigest()[:16]
+
+
+def _value_fingerprint(value: Any) -> str | None:
+    """Return a case-sensitive truncated hash for long string values, else ``None``.
+
+    Short values are never fingerprinted: they are cheap to guess from a hash.
+    """
+    if not isinstance(value, str) or len(value) < _FINGERPRINT_MIN_LENGTH:
+        return None
+    digest = hashlib.sha256(b"tempesttrace-value:" + value.encode("utf-8", "surrogatepass"))
+    return digest.hexdigest()[:16]
 
 
 def _usb_id(vendor: str, product: str, interface: str | None = None) -> dict[str, str]:
@@ -349,8 +376,14 @@ def _flags(value: str) -> list[str]:
     return flags
 
 
-def describe_scalar(path: str, value: Any, source_text: str | None = None) -> dict[str, Any]:
-    """Describe a scalar's shape and optional URL structure, never its contents."""
+def describe_scalar(
+    path: str, value: Any, source_text: str | None = None, *, fingerprint: bool = False
+) -> dict[str, Any]:
+    """Describe a scalar's shape and optional URL structure, never its contents.
+
+    With ``fingerprint`` set, long string values also get a truncated hash so two captures
+    can be compared for equality without exposing the value.
+    """
     kind = _value_type(value)
     rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     result: dict[str, Any] = {
@@ -363,26 +396,59 @@ def describe_scalar(path: str, value: Any, source_text: str | None = None) -> di
     url = _url_shape(source_text if source_text is not None else rendered)
     if url is not None:
         result["url"] = url
+    if fingerprint:
+        digest = _value_fingerprint(value)
+        if digest is not None:
+            result["value_fingerprint"] = digest
     return result
 
 
-def _flatten_json(value: Any, prefix: str = "") -> list[dict[str, Any]]:
+def _flatten_json(
+    value: Any, prefix: str = "", *, fingerprint: bool = False
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     if isinstance(value, dict):
-        for key, child in value.items():
-            child_path = f"{prefix}.{key}" if prefix else str(key)
-            if isinstance(child, dict | list):
-                records.extend(_flatten_json(child, child_path))
-            else:
-                records.append(describe_scalar(child_path, child))
+        children = [
+            (f"{prefix}.{key}" if prefix else str(key), child) for key, child in value.items()
+        ]
     elif isinstance(value, list):
-        for index, child in enumerate(value):
-            child_path = f"{prefix}[{index}]"
-            if isinstance(child, dict | list):
-                records.extend(_flatten_json(child, child_path))
-            else:
-                records.append(describe_scalar(child_path, child))
+        children = [(f"{prefix}[{index}]", child) for index, child in enumerate(value)]
+    else:
+        children = []
+    for child_path, child in children:
+        if isinstance(child, dict | list):
+            records.extend(_flatten_json(child, child_path, fingerprint=fingerprint))
+        else:
+            records.append(describe_scalar(child_path, child, fingerprint=fingerprint))
     return records
+
+
+def _type_id(record: Any) -> str | None:
+    value = record.get("id") if isinstance(record, dict) else None
+    if isinstance(value, str) and _TYPE_ID_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _type_ids(data: Any) -> list[dict[str, str]]:
+    """List OBS source and filter type ids from a scene collection, never names."""
+    sources = data.get("sources") if isinstance(data, dict) else None
+    if not isinstance(sources, list):
+        return []
+    found: list[dict[str, str]] = []
+    for index, source in enumerate(sources):
+        records = [(f"sources[{index}]", source)]
+        filters = source.get("filters") if isinstance(source, dict) else None
+        if isinstance(filters, list):
+            records.extend(
+                (f"sources[{index}].filters[{position}]", item)
+                for position, item in enumerate(filters)
+            )
+        for path, record in records:
+            type_id = _type_id(record)
+            if type_id is not None:
+                found.append({"path": path, "id": type_id})
+    return found
 
 
 def _yaml_scalar(raw: str) -> tuple[str, str, int, list[str]]:
@@ -405,7 +471,7 @@ def _yaml_scalar(raw: str) -> tuple[str, str, int, list[str]]:
     return kind, value, len(value), character_classes(value)
 
 
-def _yaml_fields(text: str) -> list[dict[str, Any]]:
+def _yaml_fields(text: str, *, fingerprint: bool = False) -> list[dict[str, Any]]:
     fields: list[dict[str, Any]] = []
     parents: list[tuple[int, str]] = []
     list_items: dict[int, int] = {}
@@ -440,7 +506,7 @@ def _yaml_fields(text: str) -> list[dict[str, Any]]:
             if not raw:
                 parents.append((indent, key))
                 continue
-        kind, _, length, classes = _yaml_scalar(raw)
+        kind, unquoted, length, classes = _yaml_scalar(raw)
         flags = _flags(raw)
         record: dict[str, Any] = {
             "path": path,
@@ -452,11 +518,15 @@ def _yaml_fields(text: str) -> list[dict[str, Any]]:
         url = _url_shape(raw)
         if url is not None:
             record["url"] = url
+        if fingerprint and kind == "string":
+            digest = _value_fingerprint(unquoted)
+            if digest is not None:
+                record["value_fingerprint"] = digest
         fields.append(record)
     return fields
 
 
-def _ini_fields(text: str) -> list[dict[str, Any]]:
+def _ini_fields(text: str, *, fingerprint: bool = False) -> list[dict[str, Any]]:
     parser = _CasePreservingConfigParser(interpolation=None, strict=False)
     try:
         parser.read_string(text)
@@ -465,7 +535,7 @@ def _ini_fields(text: str) -> list[dict[str, Any]]:
     fields: list[dict[str, Any]] = []
     for section in parser.sections():
         for key, value in parser.items(section):
-            fields.append(describe_scalar(f"{section}.{key}", value))
+            fields.append(describe_scalar(f"{section}.{key}", value, fingerprint=fingerprint))
     return fields
 
 
@@ -527,14 +597,14 @@ def _device_records(text: str) -> list[dict[str, Any]]:
     return records
 
 
-def _safe_path(value: str) -> str:
+def safe_path(value: str) -> str:
     safe = _WINDOWS_USER_RE.sub(r"\1<user>", value)
     safe = _LINUX_USER_RE.sub(r"\1<user>", safe)
     return safe
 
 
 def _safe_root(root: Path) -> str:
-    normalized = _safe_path(str(root))
+    normalized = safe_path(str(root))
     parts = re.split(r"[\\/]", normalized.rstrip("\\/"))
     for index, part in enumerate(parts[:-1]):
         if part.lower() in {"home", "users"}:
@@ -595,16 +665,50 @@ def _classify(data: bytes, suffix: str) -> tuple[str, str | None]:
     return detected_type, text
 
 
-def _walk_files(root: Path) -> list[Path]:
+def _directory_totals(directory: Path) -> tuple[int, int]:
+    count = 0
+    size = 0
+    for current, dirs, files in os.walk(directory, followlinks=False):
+        dirs[:] = [name for name in dirs if not (Path(current) / name).is_symlink()]
+        for name in files:
+            try:
+                info = (Path(current) / name).lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                count += 1
+                size += info.st_size
+    return count, size
+
+
+def walk_files(root: Path) -> tuple[list[Path], list[dict[str, Any]]]:
+    """Return regular files beneath ``root`` plus cache directories summarised by count.
+
+    Cache directories are pruned: their contents are bulky, regenerable and have no
+    diagnostic value, so only a file count and total size are reported for them.
+    """
     result: list[Path] = []
+    skipped: list[dict[str, Any]] = []
     for current, dirs, files in os.walk(root, followlinks=False):
         current_path = Path(current)
-        dirs[:] = sorted(
-            name
-            for name in dirs
-            if not (current_path / name).is_symlink()
-            and not stat.S_ISLNK((current_path / name).lstat().st_mode)
-        )
+        kept: list[str] = []
+        for name in sorted(dirs):
+            candidate = current_path / name
+            if candidate.is_symlink() or stat.S_ISLNK(candidate.lstat().st_mode):
+                continue
+            if name.casefold() in _CACHE_DIRECTORY_NAMES:
+                count, size = _directory_totals(candidate)
+                skipped.append(
+                    {
+                        "path": safe_path(candidate.relative_to(root).as_posix()),
+                        "reason": "cache",
+                        "file_count": count,
+                        "total_bytes": size,
+                    }
+                )
+                continue
+            kept.append(name)
+        dirs[:] = kept
         for name in sorted(files):
             candidate = current_path / name
             try:
@@ -612,49 +716,87 @@ def _walk_files(root: Path) -> list[Path]:
                     result.append(candidate)
             except OSError:
                 continue
-    return result
+    skipped.sort(key=lambda item: item["path"])
+    return result, skipped
 
 
-def capture_tree(root: str | Path) -> dict[str, Any]:
-    """Return a value-free shape inventory for regular files beneath ``root``."""
+def _structured_fields(
+    detected_type: str, text: str, *, fingerprint_values: bool
+) -> dict[str, Any]:
+    """Return the ``fields`` (and ``type_ids``) entries for parsed text files."""
+    if detected_type == "json":
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return {"fields": []}
+        result: dict[str, Any] = {"fields": _flatten_json(parsed, fingerprint=fingerprint_values)}
+        type_ids = _type_ids(parsed)
+        if type_ids:
+            result["type_ids"] = type_ids
+        return result
+    if detected_type == "ini":
+        return {"fields": _ini_fields(text, fingerprint=fingerprint_values)}
+    if detected_type == "yaml":
+        return {"fields": _yaml_fields(text, fingerprint=fingerprint_values)}
+    return {}
+
+
+def _file_entry(path: Path, base: Path, *, fingerprint_values: bool) -> dict[str, Any] | None:
+    try:
+        info = path.stat(follow_symlinks=False)
+        with path.open("rb") as source:
+            data = source.read(_MAX_INSPECT_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > _MAX_INSPECT_BYTES:
+        detected_type = "sqlite" if data.startswith(b"SQLite format 3\x00") else "oversized"
+        text = None
+    else:
+        detected_type, text = _classify(data, path.suffix.lower())
+    entry: dict[str, Any] = {
+        "path": safe_path(path.relative_to(base).as_posix()),
+        "size_bytes": info.st_size,
+        "modified_utc": dt.datetime.fromtimestamp(info.st_mtime, tz=dt.UTC).isoformat(),
+        "detected_type": detected_type,
+    }
+    if detected_type == "sqlite":
+        entry["sqlite_schema"] = _sqlite_schema(path)
+    elif detected_type == "pem" and text is not None:
+        entry["pem_block_types"] = sorted(set(_PEM_RE.findall(text)))
+        entry["device_ids"] = _device_records(text)
+    elif text is not None:
+        entry.update(_structured_fields(detected_type, text, fingerprint_values=fingerprint_values))
+        entry["device_ids"] = _device_records(text)
+    return entry
+
+
+def capture_tree(root: str | Path, *, fingerprint_values: bool = False) -> dict[str, Any]:
+    """Return a value-free shape inventory for regular files beneath ``root``.
+
+    ``fingerprint_values`` adds a truncated hash to long string values so captures taken
+    before and after a change can be compared. Treat the fingerprints as pseudonymous.
+    """
     base = Path(root).expanduser()
     if base.is_symlink() or not base.is_dir():
         raise ValueError("capture root must be an existing, non-symlink directory")
-    entries: list[dict[str, Any]] = []
-    for path in _walk_files(base):
-        try:
-            info = path.stat(follow_symlinks=False)
-            with path.open("rb") as source:
-                data = source.read(_MAX_INSPECT_BYTES + 1)
-        except OSError:
-            continue
-        relative = path.relative_to(base).as_posix()
-        if len(data) > _MAX_INSPECT_BYTES:
-            detected_type = "sqlite" if data.startswith(b"SQLite format 3\x00") else "oversized"
-            text = None
-        else:
-            detected_type, text = _classify(data, path.suffix.lower())
-        entry: dict[str, Any] = {
-            "path": _safe_path(relative),
-            "size_bytes": info.st_size,
-            "modified_utc": dt.datetime.fromtimestamp(info.st_mtime, tz=dt.UTC).isoformat(),
-            "detected_type": detected_type,
-        }
-        if detected_type == "sqlite":
-            entry["sqlite_schema"] = _sqlite_schema(path)
-        elif detected_type == "pem" and text is not None:
-            entry["pem_block_types"] = sorted(set(_PEM_RE.findall(text)))
-            entry["device_ids"] = _device_records(text)
-        elif text is not None:
-            if detected_type == "json":
-                try:
-                    entry["fields"] = _flatten_json(json.loads(text))
-                except json.JSONDecodeError:
-                    entry["fields"] = []
-            elif detected_type == "ini":
-                entry["fields"] = _ini_fields(text)
-            elif detected_type == "yaml":
-                entry["fields"] = _yaml_fields(text)
-            entry["device_ids"] = _device_records(text)
-        entries.append(entry)
-    return {"root": _safe_root(base), "files": entries}
+    files, skipped = walk_files(base)
+    entries = [
+        entry
+        for path in files
+        if (entry := _file_entry(path, base, fingerprint_values=fingerprint_values)) is not None
+    ]
+    report: dict[str, Any] = {"root": _safe_root(base), "files": entries}
+    if skipped:
+        report["skipped_directories"] = skipped
+    return report
+
+
+def write_report(report: dict[str, Any], output_dir: Path, name: str) -> Path:
+    """Write ``report`` as UTF-8 JSON to ``output_dir/name-YYYYMMDD-HHMMSS.json``."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
+    target = output_dir / f"{name}-{stamp}.json"
+    with target.open("x", encoding="utf-8", newline="\n") as handle:
+        json.dump(report, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    return target

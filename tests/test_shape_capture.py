@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -177,6 +178,69 @@ def test_cli_emits_value_free_json(tmp_path: Path) -> None:
 
     assert "secret-canary-123" not in result.stdout
     assert json.loads(result.stdout)["files"][0]["detected_type"] == "json"
+
+
+def test_cli_writes_timestamped_utf8_report_to_output_dir(tmp_path: Path) -> None:
+    root = tmp_path / "obs-studio"
+    root.mkdir()
+    (root / "service.json").write_text('{"key":"secret-canary-123"}', encoding="utf-8")
+    output_dir = tmp_path / "out" / "nested"
+    script = Path(__file__).parents[1] / "tools" / "shape_capture.py"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            str(root),
+            "--output-dir",
+            str(output_dir),
+            "--name",
+            "lovense",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    reports = list(output_dir.glob("lovense-*.json"))
+    assert len(reports) == 1
+    assert re.fullmatch(r"lovense-\d{8}-\d{6}\.json", reports[0].name)
+    assert result.stdout.strip() == str(reports[0])
+    raw = reports[0].read_bytes()
+    assert not raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    assert b"secret-canary-123" not in raw
+    assert json.loads(raw.decode("utf-8"))["files"][0]["detected_type"] == "json"
+
+
+def test_cli_output_dir_defaults_report_name(tmp_path: Path) -> None:
+    root = tmp_path / "obs-studio"
+    root.mkdir()
+    script = Path(__file__).parents[1] / "tools" / "shape_capture.py"
+
+    subprocess.run(
+        [sys.executable, str(script), str(root), "--output-dir", str(tmp_path / "out")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert len(list((tmp_path / "out").glob("obs-shape-*.json"))) == 1
+
+
+def test_cli_rejects_unsafe_report_name(tmp_path: Path) -> None:
+    root = tmp_path / "obs-studio"
+    root.mkdir()
+    script = Path(__file__).parents[1] / "tools" / "shape_capture.py"
+
+    result = subprocess.run(
+        [sys.executable, str(script), str(root), "--output-dir", str(tmp_path), "--name", "../x"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 2
+    assert "--name" in result.stderr
 
 
 def test_cli_rejects_missing_capture_root(tmp_path: Path) -> None:
@@ -355,3 +419,154 @@ def test_linux_usb_inventory_reports_no_devices_without_echoing_sysfs_errors(
         "reason": "video4linux_sysfs_unavailable",
         "devices": [],
     }
+
+
+def _write_scene(root: Path, sources: list[dict[str, object]]) -> None:
+    (root / "basic" / "scenes").mkdir(parents=True)
+    (root / "basic" / "scenes" / "Scene.json").write_text(
+        json.dumps({"name": "secret-scene-name", "sources": sources}), encoding="utf-8"
+    )
+
+
+def test_capture_records_source_and_filter_type_ids_but_not_names(tmp_path: Path) -> None:
+    _write_scene(
+        tmp_path,
+        [
+            {
+                "id": "lovese_browser_source",
+                "versioned_id": "lovese_browser_source",
+                "name": "secret-source-name",
+                "settings": {},
+                "filters": [{"id": "color_filter_v2", "name": "secret-filter-name"}],
+            },
+            {"id": "scene", "name": "another-secret-name", "settings": {}},
+        ],
+    )
+
+    report = capture_tree(tmp_path)
+
+    entry = report["files"][0]
+    assert entry["type_ids"] == [
+        {"path": "sources[0]", "id": "lovese_browser_source"},
+        {"path": "sources[0].filters[0]", "id": "color_filter_v2"},
+        {"path": "sources[1]", "id": "scene"},
+    ]
+    dumped = json.dumps(report)
+    assert "secret-source-name" not in dumped
+    assert "secret-filter-name" not in dumped
+
+
+def test_capture_omits_type_ids_that_are_not_plain_identifiers(tmp_path: Path) -> None:
+    _write_scene(
+        tmp_path,
+        [
+            {"id": "Secret Canary 123!", "settings": {}},
+            {"id": "x" * 200, "settings": {}},
+            {"id": 7, "settings": {}},
+            {"id": "browser_source", "settings": {}},
+        ],
+    )
+
+    entry = capture_tree(tmp_path)["files"][0]
+
+    assert entry["type_ids"] == [{"path": "sources[3]", "id": "browser_source"}]
+    assert "Secret Canary" not in json.dumps(entry)
+
+
+def test_capture_has_no_type_ids_for_non_scene_json(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text('{"id": "looks_like_a_type"}', encoding="utf-8")
+
+    assert "type_ids" not in capture_tree(tmp_path)["files"][0]
+
+
+_LONG_TOKEN = "canary-token-ABCDEF-0123456789"
+
+
+def _write_token_files(root: Path, token: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "a.json").write_text(json.dumps({"auth": {"token": token}, "port": "8080"}))
+    (root / "b.ini").write_text(f"[Account]\nToken={token}\nPort=8080\n", encoding="utf-8")
+    (root / "c.yaml").write_text(f"auth:\n  token: {token}\n  port: 8080\n", encoding="utf-8")
+
+
+def _fingerprints(report: dict[str, object]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for entry in report["files"]:  # type: ignore[attr-defined]
+        for field in entry.get("fields", []):
+            if "value_fingerprint" in field:
+                result[f"{entry['path']}:{field['path']}"] = field["value_fingerprint"]
+    return result
+
+
+def test_value_fingerprints_are_off_by_default(tmp_path: Path) -> None:
+    _write_token_files(tmp_path, _LONG_TOKEN)
+
+    assert _fingerprints(capture_tree(tmp_path)) == {}
+
+
+def test_value_fingerprints_compare_across_captures_without_exposing_values(
+    tmp_path: Path,
+) -> None:
+    _write_token_files(tmp_path / "one", _LONG_TOKEN)
+    _write_token_files(tmp_path / "two", _LONG_TOKEN)
+    _write_token_files(tmp_path / "three", _LONG_TOKEN + "-rotated")
+
+    first = capture_tree(tmp_path / "one", fingerprint_values=True)
+    second = capture_tree(tmp_path / "two", fingerprint_values=True)
+    third = capture_tree(tmp_path / "three", fingerprint_values=True)
+
+    assert _fingerprints(first) == _fingerprints(second)
+    assert len(_fingerprints(first)) == 3
+    assert all(
+        _fingerprints(first)[key] != _fingerprints(third)[key] for key in _fingerprints(first)
+    )
+    assert _LONG_TOKEN not in json.dumps(first)
+    assert all(re.fullmatch(r"[0-9a-f]{16}", value) for value in _fingerprints(first).values())
+
+
+def test_value_fingerprints_skip_short_values(tmp_path: Path) -> None:
+    _write_token_files(tmp_path, _LONG_TOKEN)
+
+    fields = capture_tree(tmp_path, fingerprint_values=True)["files"][0]["fields"]
+
+    port = next(field for field in fields if field["path"].endswith("port"))
+    assert "value_fingerprint" not in port
+
+
+def test_capture_counts_cache_directories_instead_of_listing_files(tmp_path: Path) -> None:
+    cache = tmp_path / "plugin_config" / "obs-browser" / "Code Cache" / "js"
+    cache.mkdir(parents=True)
+    (cache / "one").write_bytes(b"\x00" * 10)
+    (cache / "two").write_bytes(b"\x00" * 5)
+    storage = tmp_path / "plugin_config" / "obs-browser" / "Local Storage"
+    storage.mkdir()
+    (storage / "keep.ldb").write_bytes(b"\x00data")
+
+    report = capture_tree(tmp_path)
+
+    assert [entry["path"] for entry in report["files"]] == [
+        "plugin_config/obs-browser/Local Storage/keep.ldb"
+    ]
+    assert report["skipped_directories"] == [
+        {
+            "path": "plugin_config/obs-browser/Code Cache",
+            "reason": "cache",
+            "file_count": 2,
+            "total_bytes": 15,
+        }
+    ]
+
+
+def test_cli_accepts_fingerprint_flag(tmp_path: Path) -> None:
+    _write_token_files(tmp_path / "root", _LONG_TOKEN)
+    script = Path(__file__).parents[1] / "tools" / "shape_capture.py"
+
+    result = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "root"), "--fingerprint-values"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert "value_fingerprint" in result.stdout
+    assert _LONG_TOKEN not in result.stdout

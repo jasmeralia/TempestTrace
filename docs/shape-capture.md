@@ -44,6 +44,73 @@ python tools/shape_capture.py "$env:APPDATA\obs-studio" > "$env:TEMP\obs-shape.j
 python3 tools/shape_capture.py "$HOME/.config/obs-studio" > "$HOME/obs-shape.json"
 ```
 
+To write the report straight to a UTF-8 file, use `--output-dir`. The file is named
+`NAME-YYYYMMDD-HHMMSS.json` (`--name` sets NAME, default `obs-shape`) and its path is
+printed. This avoids PowerShell's `>` redirect, which writes UTF-16.
+
+## What else the report records
+
+- **Source and filter type ids.** For scene collections, each source and filter's `id` is
+  listed under `type_ids` by position (`sources[3]`, `sources[3].filters[0]`). Only values
+  that look like plain plugin identifiers are kept. Names, settings and anything else stay
+  out. This is how a plugin's source type, such as the Lovense browser source, is told
+  apart from the others.
+- **Cache directories.** Browser and shader caches (`Cache`, `Code Cache`, `GPUCache` and
+  similar) are not walked file by file. They appear under `skipped_directories` with a
+  file count and total size. Cookie and storage databases outside them are still listed,
+  with table and column names.
+- **Optional value fingerprints.** `--fingerprint-values` adds a `value_fingerprint`
+  (16 hex characters of a SHA-256) to long string values, so two captures can be compared
+  for equality without exposing the value. This is how a sign-out and sign-in shows which
+  fields the server re-issues. Values shorter than 12 characters are never hashed, because
+  short values are cheap to guess from a hash. Fingerprints are stable and pseudonymous:
+  someone who can guess a value can confirm it, and reports can be correlated with one
+  another. Use the mode only for captures you keep local.
+
+## Capturing in one step on Windows
+
+`make capture-shape` wraps the tool with Python 3.14, the OBS folder under `%APPDATA%`,
+and `F:/Downloads/TempestTrace` as the output folder.
+
+`make capture-all` is the one-command capture. It searches `ProgramData`, `APPDATA` and
+`LOCALAPPDATA` (up to three levels deep) for folders whose name contains `obs-studio` or
+`lovense`, then writes into the output folder:
+
+- `listing-LABEL-TIMESTAMP.json`: every file in those folders with its size and modified
+  time (no contents).
+- `shape-LABEL-FOLDER-ROOT-TIMESTAMP.json`: one shape report per folder found.
+
+Run it once per application state, changing `CAPTURE_LABEL` each time:
+
+```sh
+make capture-all CAPTURE_LABEL=signed-in CAPTURE_FLAGS=--fingerprint-values
+# sign out of the application, then
+make capture-all CAPTURE_LABEL=signed-out CAPTURE_FLAGS=--fingerprint-values
+```
+
+`make capture-listing` writes only the file listing, and `make capture-diff` compares two
+listings to show which files an application created, removed or touched:
+
+```sh
+make capture-diff BEFORE=F:/Downloads/TempestTrace/listing-a-....json AFTER=F:/Downloads/TempestTrace/listing-b-....json
+```
+
+Variables you can override on the command line:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CAPTURE_PYTHON` | `python3.14` | Interpreter. Use `py -3.14` if only the launcher is installed. |
+| `CAPTURE_DIR` | `F:/Downloads/TempestTrace` | Output folder. |
+| `CAPTURE_LABEL` | `capture` | State name used in file names. |
+| `CAPTURE_FLAGS` | empty | Extra tool flags, such as `--fingerprint-values`. |
+| `CAPTURE_ENV_ROOTS` | `ProgramData APPDATA LOCALAPPDATA` | Environment variables naming the folders to search. Add `ProgramFiles` to search it too. |
+| `CAPTURE_MATCHES` | `obs-studio lovense` | Folder-name fragments to look for (case-insensitive). |
+| `CAPTURE_ROOT` | `%APPDATA%/obs-studio` | Folder for `capture-shape`. No default off Windows. |
+| `CAPTURE_NAME` | `obs-shape` | File name prefix for `capture-shape`. |
+
+The tools are `tools/shape_capture.py` and `tools/shape_listing.py`. Their library code is
+in `src/tempesttrace/shape_capture.py` and `src/tempesttrace/shape_listing.py`.
+
 Run it separately for each OBS tree and plugin-data folder that needs inspection. Keep
 the reports local and out of version control. Review them before sharing: although values
 are omitted, paths, plugin names, schema names and file metadata can still identify a

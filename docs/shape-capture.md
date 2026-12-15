@@ -9,16 +9,23 @@ The JSON report records relative file paths, sizes, modification times and detec
 types. JSON, INI and YAML files include key paths, value types, lengths, character classes
 and shape flags. URL values include their scheme, host, port, path-segment shapes and
 parameter names; query values are never included. PEM blocks report block types only.
-Device identifiers are represented by templates and component shapes. No scalar values,
-URLs, emails, IDs or PEM contents are included in the report.
+Device identifiers are represented by templates and component shapes. OBS camera device
+records also include the USB vendor/product IDs and a stable fingerprint for the hidden
+instance value, so entries for identical camera models can be distinguished. No raw
+instance IDs, serial numbers, URLs, emails or PEM contents are included in the report.
 
 The capture also queries the host's live camera devices. On Windows it uses the built-in
-PowerShell CIM interface to read present Camera/Image PnP IDs. On Linux it follows
-`/sys/class/video4linux` device links to USB vendor/product IDs and serials. The report
-contains only masked VID/PID templates, serial/instance lengths and character classes,
-and whether same-model cameras have distinct instance values. It does not include raw
-hardware IDs, serials, camera names, or manufacturer/product strings. Multiple video
-nodes belonging to the same USB camera are collapsed into one device entry.
+PowerShell CIM interface to read present Camera/Image PnP records. On Linux it follows
+`/sys/class/video4linux` device links to USB IDs, product names and manufacturer strings.
+The report includes the actual vendor/product IDs and device name/manufacturer reported
+by the OS, when available. These fields identify the camera model; names can vary by
+driver. Raw PnP instance IDs and USB serials remain private. A truncated SHA-256
+fingerprint of the instance value is included to distinguish otherwise identical
+devices across entries and captures. Treat fingerprints as pseudonymous identifiers:
+they are stable and can be correlated between reports. Instance lengths and character
+classes are also included, along with whether same-model cameras have distinct instances.
+Multiple video nodes belonging to the same USB camera are collapsed into one device
+entry.
 
 Run the script directly on the OS whose attached cameras you want to inspect. A mounted
 Windows OBS folder accessed from Linux only provides saved configuration files; it cannot

@@ -103,6 +103,10 @@ def test_capture_marks_device_ids_that_only_differ_by_instance(tmp_path: Path) -
     devices = report["files"][0]["device_ids"]
     assert len(devices) == 2
     assert all(device["differs_only_by_instance_or_serial"] for device in devices)
+    assert all(
+        device["usb_id"] == {"vendor_id": "1234", "product_id": "ABCD"} for device in devices
+    )
+    assert len({device["instance_fingerprint"] for device in devices}) == 2
 
 
 def test_device_ids_with_different_vid_or_pid_are_not_called_distinguishable_twins(
@@ -122,6 +126,10 @@ def test_device_ids_with_different_vid_or_pid_are_not_called_distinguishable_twi
 
     assert len(devices) == 2
     assert all(not device["differs_only_by_instance_or_serial"] for device in devices)
+    assert [device["usb_id"] for device in devices] == [
+        {"vendor_id": "1234", "product_id": "ABCD"},
+        {"vendor_id": "5678", "product_id": "EF01"},
+    ]
 
 
 def test_capture_does_not_follow_directory_symlinks_and_reports_pem_type(tmp_path: Path) -> None:
@@ -202,6 +210,8 @@ def test_linux_usb_inventory_reports_shapes_and_keeps_camera_serials_private(
         video.mkdir(parents=True)
         (usb / "idVendor").write_text("1abc\n", encoding="ascii")
         (usb / "idProduct").write_text("00de\n", encoding="ascii")
+        (usb / "manufacturer").write_text("Camera Maker\n", encoding="utf-8")
+        (usb / "product").write_text("Studio Camera\n", encoding="utf-8")
         (usb / "serial").write_text(serial + "\n", encoding="ascii")
         node = sysfs / f"class/video4linux/video{index}"
         node.mkdir(parents=True)
@@ -213,18 +223,33 @@ def test_linux_usb_inventory_reports_shapes_and_keeps_camera_serials_private(
     assert report["status"] == "ok"
     assert report["host_os"] == "linux"
     assert len(report["devices"]) == 2
-    assert all(device["vid_pid"] == "VID_HHHH&PID_HHHH" for device in report["devices"])
+    assert all(
+        device["usb_id"] == {"vendor_id": "1ABC", "product_id": "00DE"}
+        for device in report["devices"]
+    )
+    assert all(device["device_name"] == "Studio Camera" for device in report["devices"])
+    assert all(device["manufacturer"] == "Camera Maker" for device in report["devices"])
     assert all(device["differs_only_by_instance_or_serial"] for device in report["devices"])
     assert "SERIAL-ALPHA-001" not in serialized
     assert "SERIAL-BRAVO-002" not in serialized
-    assert "1abc" not in serialized
-    assert "00de" not in serialized
+    assert "1ABC" in serialized
+    assert "00DE" in serialized
 
 
-def test_windows_usb_inventory_masks_pnp_instance_ids() -> None:
-    pnp_ids = [
-        r"USB\VID_1ABC&PID_00DE\CAMERA-SERIAL-ALPHA",
-        r"USB\VID_1ABC&PID_00DE\CAMERA-SERIAL-BRAVO",
+def test_windows_usb_inventory_reports_camera_identity_without_serials() -> None:
+    pnp_devices = [
+        {
+            "PNPDeviceID": r"USB\VID_1ABC&PID_00DE\CAMERA-SERIAL-ALPHA",
+            "Name": "Lumina Camera - Raw",
+            "Manufacturer": "Lumina",
+            "PNPClass": "Camera",
+        },
+        {
+            "PNPDeviceID": r"USB\VID_1ABC&PID_00DE\CAMERA-SERIAL-BRAVO",
+            "Name": "Lumina Camera - Raw",
+            "Manufacturer": "Lumina",
+            "PNPClass": "Camera",
+        },
     ]
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -233,7 +258,7 @@ def test_windows_usb_inventory_masks_pnp_instance_ids() -> None:
         return subprocess.CompletedProcess(
             command,
             0,
-            stdout=json.dumps([{"PNPDeviceID": value} for value in pnp_ids]),
+            stdout=json.dumps(pnp_devices),
             stderr="",
         )
 
@@ -245,11 +270,15 @@ def test_windows_usb_inventory_masks_pnp_instance_ids() -> None:
     assert report["status"] == "ok"
     assert report["host_os"] == "windows"
     assert len(report["devices"]) == 2
-    assert all(device["vid_pid"] == "VID_HHHH&PID_HHHH" for device in report["devices"])
+    assert all(
+        device["usb_id"] == {"vendor_id": "1ABC", "product_id": "00DE"}
+        for device in report["devices"]
+    )
+    assert all(device["device_name"] == "Lumina Camera - Raw" for device in report["devices"])
+    assert all(device["manufacturer"] == "Lumina" for device in report["devices"])
     assert all(device["differs_only_by_instance_or_serial"] for device in report["devices"])
-    assert all("CAMERA-SERIAL" not in serialized for _ in pnp_ids)
-    assert "1ABC" not in serialized
-    assert "00DE" not in serialized
+    assert len({device["instance_fingerprint"] for device in report["devices"]}) == 2
+    assert "CAMERA-SERIAL" not in serialized
 
 
 def test_wsl_uses_windows_pnp_inventory_instead_of_linux_sysfs(tmp_path: Path) -> None:
@@ -257,7 +286,14 @@ def test_wsl_uses_windows_pnp_inventory_instead_of_linux_sysfs(tmp_path: Path) -
         return subprocess.CompletedProcess(
             command,
             0,
-            stdout=json.dumps({"PNPDeviceID": r"USB\VID_1ABC&PID_00DE\HOST-CAMERA"}),
+            stdout=json.dumps(
+                {
+                    "PNPDeviceID": r"USB\VID_1ABC&PID_00DE\HOST-CAMERA",
+                    "Name": "Lumina Camera - Plus",
+                    "Manufacturer": "Lumina",
+                    "PNPClass": "Camera",
+                }
+            ),
             stderr="",
         )
 
@@ -271,7 +307,8 @@ def test_wsl_uses_windows_pnp_inventory_instead_of_linux_sysfs(tmp_path: Path) -
 
     assert report["execution_environment"] == "wsl"
     assert report["host_os"] == "windows"
-    assert report["devices"][0]["vid_pid"] == "VID_HHHH&PID_HHHH"
+    assert report["devices"][0]["usb_id"] == {"vendor_id": "1ABC", "product_id": "00DE"}
+    assert report["devices"][0]["device_name"] == "Lumina Camera - Plus"
     assert "HOST-CAMERA" not in json.dumps(report)
 
 

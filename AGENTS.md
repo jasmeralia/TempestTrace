@@ -29,3 +29,13 @@ PRs require `Lint & Test`, `codecov/project`, and `codecov/patch`. Keep pytest-c
 the dedicated `DEPENDABOT_MERGE_TOKEN` Dependabot secret so its master merge triggers
 release CI. Configure it in Settings → Secrets and variables → Dependabot; an Actions
 secret is not exposed to Dependabot-triggered workflows.
+
+## Capture environment
+
+The OBS install used for shape captures and manual testing is the maintainer's own
+debugging install. It mirrors the sender's plugin setup so problems can be reproduced;
+it is not used for streaming. Every account, token and key in it belongs to the
+maintainer. Nobody on this project has, or wants, access to the sender's accounts or
+credentials, so never ask for them or suggest copying them. Because the install is for
+debugging, signing out and in, toggling plugin features and entering canary values are
+all safe there.

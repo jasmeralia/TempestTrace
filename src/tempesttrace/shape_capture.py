@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import configparser
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -27,13 +28,14 @@ _GUID_RE = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", re.I)
 _WINDOWS_USER_RE = re.compile(r"(?i)([\\/]Users[\\/])[^\\/]+")
 _LINUX_USER_RE = re.compile(r"(?i)([\\/]home[\\/])[^\\/]+")
 _USB_DEVICE_RE = re.compile(
-    r"(?P<prefix>\\\\\?\\usb#vid_[0-9a-f]{4}&pid_[0-9a-f]{4}"
-    r"(?:&mi_[0-9a-f]{2})?#)(?P<instance>[^#\\\s]+)"
+    r"\\\\\?\\usb#vid_(?P<vendor>[0-9a-f]{4})&pid_(?P<product>[0-9a-f]{4})"
+    r"(?:&mi_(?P<interface>[0-9a-f]{2}))?#(?P<instance>[^#\\\s]+)"
     r"(?P<tail>#\{[0-9a-f-]{36}\}\\global)",
     re.I,
 )
 _USB_SERIAL_RE = re.compile(
-    r"(?P<prefix>USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}\\)"
+    r"USB\\VID_(?P<vendor>[0-9A-F]{4})&PID_(?P<product>[0-9A-F]{4})"
+    r"(?:&MI_(?P<interface>[0-9A-F]{2}))?\\"
     r"(?P<instance>[^\\\s]+)",
     re.I,
 )
@@ -49,8 +51,20 @@ _POWERSHELL_CAMERA_QUERY = (
     "Get-CimInstance Win32_PnPEntity | "
     "Where-Object { $_.Present -and $_.PNPClass -in @('Camera','Image') "
     "-and $_.PNPDeviceID -match '^USB\\\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' } | "
-    "Select-Object -ExpandProperty PNPDeviceID | ConvertTo-Json -Compress"
+    "Select-Object PNPDeviceID,Name,Manufacturer,PNPClass | ConvertTo-Json -Compress"
 )
+
+
+def _fingerprint(value: str) -> str:
+    """Return a stable, non-reversible identifier for a device instance."""
+    return hashlib.sha256(value.casefold().encode("utf-8")).hexdigest()[:16]
+
+
+def _usb_id(vendor: str, product: str, interface: str | None = None) -> dict[str, str]:
+    result = {"vendor_id": vendor.upper(), "product_id": product.upper()}
+    if interface is not None:
+        result["interface"] = f"MI_{interface.upper()}"
+    return result
 
 
 def _inventory_result(
@@ -133,11 +147,17 @@ def _windows_usb_inventory(
         model = f"{vendor.upper()}:{product.upper()}:{interface or ''}"
         identities.append((model, instance))
         device: dict[str, Any] = {
-            "vid_pid": "VID_HHHH&PID_HHHH",
+            "usb_id": _usb_id(vendor, product, interface),
             "instance": {"length": len(instance), "character_class": character_classes(instance)},
+            "instance_fingerprint": _fingerprint(instance),
+            "device_fingerprint": _fingerprint(f"{model}:{instance}"),
         }
-        if interface is not None:
-            device["interface"] = "MI_HH"
+        if isinstance(record, dict):
+            metadata_fields = (("Name", "device_name"), ("Manufacturer", "manufacturer"))
+            for source_key, target_key in metadata_fields:
+                value = record.get(source_key)
+                if isinstance(value, str) and value.strip():
+                    device[target_key] = value.strip()
         devices.append(device)
     _mark_usb_twins(devices, identities)
     return _inventory_result(
@@ -180,17 +200,36 @@ def _linux_usb_inventory(sysfs_root: Path, execution_environment: str) -> dict[s
                 if serial_path.exists()
                 else ""
             )
+            manufacturer_path = usb_device / "manufacturer"
+            product_path = usb_device / "product"
+            manufacturer = (
+                manufacturer_path.read_text(encoding="utf-8", errors="replace").strip()
+                if manufacturer_path.exists()
+                else ""
+            )
+            device_name = (
+                product_path.read_text(encoding="utf-8", errors="replace").strip()
+                if product_path.exists()
+                else ""
+            )
         except OSError:
             continue
         seen.add(usb_device)
         instance_identity = serial or str(usb_device)
-        identities.append((f"{vendor.lower()}:{product.lower()}", instance_identity))
+        model = f"{vendor.lower()}:{product.lower()}"
+        identities.append((model, instance_identity))
         match = re.fullmatch(r"video(\d+)", node.name)
         device = {
-            "vid_pid": "VID_HHHH&PID_HHHH",
+            "usb_id": _usb_id(vendor, product),
             "device_node": f"/dev/video<{match.group(1)}>" if match else "/dev/video<N>",
             "serial": {"length": len(serial), "character_class": character_classes(serial)},
+            "instance_fingerprint": _fingerprint(instance_identity),
+            "device_fingerprint": _fingerprint(f"{model}:{instance_identity}"),
         }
+        if device_name:
+            device["device_name"] = device_name
+        if manufacturer:
+            device["manufacturer"] = manufacturer
         devices.append(device)
     _mark_usb_twins(devices, identities)
     return _inventory_result(
@@ -207,11 +246,7 @@ def capture_usb_inventory(  # noqa: PLR0913 -- injection points keep OS queries 
     powershell_path: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
-    """Capture camera USB ID shapes through the native OS device interface.
-
-    Hardware IDs, serials, device names, and manufacturer strings are used only
-    internally to compare devices; only masked identifiers and scalar shapes escape.
-    """
+    """Capture camera USB IDs and reported names while keeping instance IDs private."""
     current_platform = (platform or sys.platform).lower()
     environment = os.environ if environ is None else environ
     windows = current_platform.startswith("win")
@@ -444,23 +479,29 @@ def _device_records(text: str) -> list[dict[str, Any]]:
     for pattern, kind in patterns:
         for match in pattern.finditer(text):
             instance = match.group("instance")
+            vendor = match.group("vendor")
+            product = match.group("product")
+            interface = match.group("interface")
+            model = f"{vendor.upper()}:{product.upper()}:{interface or ''}"
             signature = match.group(0)[: match.start("instance") - match.start()] + "<instance>"
             signature += match.group(0)[match.end("instance") - match.start() :]
-            records.append(
-                {
-                    "kind": kind,
-                    "template": (
-                        "\\\\?\\usb#vid_HHHH&pid_HHHH#<instance>{GUID}\\global"
-                        if kind == "dshow_usb"
-                        else "USB\\VID_HHHH&PID_HHHH\\<instance>"
-                    ),
-                    "instance": {
-                        "length": len(instance),
-                        "character_class": character_classes(instance),
-                    },
-                    "differs_only_by_instance_or_serial": False,
-                }
-            )
+            record: dict[str, Any] = {
+                "kind": kind,
+                "template": (
+                    "\\\\?\\usb#vid_HHHH&pid_HHHH#<instance>{GUID}\\global"
+                    if kind == "dshow_usb"
+                    else "USB\\VID_HHHH&PID_HHHH\\<instance>"
+                ),
+                "instance": {
+                    "length": len(instance),
+                    "character_class": character_classes(instance),
+                },
+                "usb_id": _usb_id(vendor, product, interface),
+                "instance_fingerprint": _fingerprint(instance),
+                "device_fingerprint": _fingerprint(f"{model}:{instance}"),
+                "differs_only_by_instance_or_serial": False,
+            }
+            records.append(record)
             comparison_groups.append((signature.casefold(), len(records) - 1))
     for pattern, kind, template in (
         (_PNP_RE, "pnp_moniker", "@device:<pnp-or-sw>:<moniker>"),

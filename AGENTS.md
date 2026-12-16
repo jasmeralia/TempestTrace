@@ -30,6 +30,16 @@ the dedicated `DEPENDABOT_MERGE_TOKEN` Dependabot secret so its master merge tri
 release CI. Configure it in Settings → Secrets and variables → Dependabot; an Actions
 secret is not exposed to Dependabot-triggered workflows.
 
+## Redaction principle
+
+Redaction is best effort. It targets Rin's primary credentials (stream keys, OAuth
+tokens, the obs-websocket password and similar named secrets) and the obvious credential
+patterns, and it strips every URL to scheme, host and port. Encryption is what limits
+leakage in transit and in Dropbox. Do not add sender-side heuristics to chase every
+conceivable secret. Instead, the receiver skill reports every unredacted credential
+pattern it finds in an export, so the receiver can confirm it, have the sender rotate the
+credential and file a bug for a future release to redact it.
+
 ## Capture environment
 
 The OBS install used for shape captures and manual testing is the maintainer's own

@@ -1089,10 +1089,15 @@ the captured shapes; real data is never committed.
     `AGENTS.md`.
 14. **Beta:** gated on slices 2 to 13 passing and on an end-to-end export from the
     reference install with maintainer-owned canary values planted in each known field,
-    which must come out redacted. Then Morgan creates a key with `age-keygen` and sends the
-    `age1...` key; they compare the fingerprint on a call; Morgan asks the sender to run an
-    export and expects the new file; Morgan decrypts and reviews it with the skill. The
-    skill's credential report is the check on the sender's real export: every hit is
+    which must come out redacted. Before any new release version is published, Morgan
+    also runs a few rounds of collection and analysis on their own setup, which is
+    intentionally similar to the sender's: a real export, decrypted and reviewed with the
+    skill, with each round's credential-report hits and diagnostic gaps fed back into the
+    rules. The same applies to every later release. Then Morgan creates a key with
+    `age-keygen` and sends the `age1...` key; they compare the fingerprint on a call; Morgan
+    asks the sender to run an export and expects the new file; Morgan decrypts and reviews
+    it with the skill. The skill's credential report is the check on the sender's real
+    export: every hit is
     confirmed, the credential rotated and a bug filed for the rule that missed it. Morgan
     has an agent re-diagnose the task 101 symptoms as a dry run and confirms both camera
     IDs are present and distinct. Value-free shape reports from the sender's install refine

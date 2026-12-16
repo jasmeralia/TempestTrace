@@ -9,9 +9,26 @@ independent of Qt, and test them with synthetic fixtures. Never commit real OBS
 profiles, scenes, logs, Dropbox metadata, tokens, or credentials.
 
 Use test-driven development for behavior changes: add a failing synthetic test,
-implement the behavior, then refactor with the tests green. Cover Windows and Linux
-path adapters, including native and Flatpak OBS locations. Add a regression test
-before fixing a discovered bug.
+implement the behavior, then refactor with the tests green. Test the Windows OBS and
+Dropbox path adapter through injected paths. Add a regression test before fixing a
+discovered bug.
+
+## Platforms
+
+Windows is the supported application platform: the GUI, the NSIS installer, the updater,
+collecting from OBS and capturing shapes from OBS. Linux is a supported platform for the
+portable core (collection over a given directory tree, redaction, URL stripping,
+manifest, verifier, age encryption, safe extraction and credential detection), for the
+tests and for the receiver skill, which runs under Linux and may import the core from a
+checkout. Keep the core free of Qt and of Windows-only imports at module level, and keep
+`tools/` portable. Running the collector from Linux over synthetic fixtures or a mounted
+Windows drive is a test and analysis convenience, not a supported end-user path.
+
+The repository still contains Linux packaging (`packaging/linux/`,
+`tests/test_linux_packaging.py`, the Linux packaging CI job), the non-Windows OBS path
+adapters and the Linux updater branches. They are being removed in slice 2 of the delivery
+plan in `docs/DESIGN.md`. Do not extend them, and do not add Linux GUI, Flatpak or
+non-Windows OBS support.
 
 Before a code PR, run `make lint` and `make test`. On Windows, also smoke-test the
 executable and NSIS installer when the packaging target exists. Keep README and
@@ -20,9 +37,10 @@ design docs current with user-facing changes.
 Successful master builds publish beta prereleases. Morgan promotes a validated
 prerelease to a full release manually using the same tag and assets. CI must never
 promote a release or downgrade one back to prerelease on rerun. CI must build and
-smoke-test the Windows executable inside its NSIS installer and all required Linux
-packages before tagging or publishing. Do not add
-`build/release-ready` until that multi-platform workflow is complete.
+smoke-test the Windows executable inside its NSIS installer before tagging or publishing.
+Until slice 2 removes the Linux packaging jobs, they still run and must stay green, but no
+release depends on extending them. Do not add `build/release-ready` until the Windows
+release workflow in the design is complete.
 
 PRs require `Lint & Test`, `codecov/project`, and `codecov/patch`. Keep pytest-cov's
 `coverage.xml` and pytest's `junit.xml` uploads working. Dependabot auto-merge uses

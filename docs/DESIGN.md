@@ -3,11 +3,21 @@
 Status: redesign specified, implementation pending. The repository still contains the
 earlier implementation: a generic credential scanner, a second "independent" scanner, a
 plain ZIP and no encryption. This document supersedes its collection, redaction and
-output contracts. Slice 12 of the delivery plan removes the old code. The path
-adapters, PyQt window, verified updater, Linux package definitions and cross-platform CI
-workflows are unchanged by the redesign, apart from the release ordering fixed in slice 2.
-CI publishes a beta prerelease only after the Windows and Linux package builds and smoke
-tests pass; hands-on installation, collection, update, sandbox and streaming checks
+output contracts. Slice 13 of the delivery plan removes the old code. The Windows path
+adapter, PyQt window, verified updater and Windows packaging are unchanged by the
+redesign, apart from the release ordering fixed in slice 3.
+
+TempestTrace is a Windows application. The GUI, the NSIS installer, the updater,
+collection from OBS and shape capture from OBS are supported on Windows only. The
+portable core (collection over a given directory tree, redaction, URL stripping, manifest,
+verifier, age encryption, safe extraction and credential detection) stays platform
+independent Python and keeps running under Linux CI, so the receiver skill and the tests
+can use it. The repository still contains Linux packaging, its CI job and the non-Windows
+OBS path adapters; slice 2 deletes them. Until it lands, nobody should extend Linux
+packaging or Linux OBS support.
+
+CI publishes a beta prerelease only after the Windows executable is built and smoke-tested
+inside its NSIS installer; hands-on installation, collection, update and streaming checks
 validate that beta before Morgan promotes it to stable.
 
 TempestTrace is sender-only. It has no receiver mode: it never generates a receiver key,
@@ -23,8 +33,7 @@ plan this document is derived from.
 ## Goal and boundaries
 
 Give a streamer (Rin) a Windows NSIS installer for an app that creates an OBS
-diagnostic backup that a second person (Morgan) can inspect with an AI agent. Provide
-the same collection and redaction behavior on native Linux desktops. The result is one
+diagnostic backup that a second person (Morgan) can inspect with an AI agent. The result is one
 encrypted file, `TempestTrace-YYYY-MM-DD_HH-MM-SS.zip.age`, in the Dropbox folder,
 produced by the app with no command-line step or manual archiving. The only thing that
 ever reaches Dropbox is that ciphertext.
@@ -37,8 +46,9 @@ an active stream.
 
 The target is regular OBS Studio only. Streamlabs Desktop (SLOBS) is not a supported
 target; Streamlabs *widget* URLs in OBS browser sources are handled by the URL rule.
-The first release targets Windows 10/11 x64 and native Linux amd64/arm64. Support
-standard OBS Studio installations on both systems and OBS Flatpak on Linux. Portable
+The first release targets Windows 10/11 x64 and standard OBS Studio installations on
+Windows. There is no Linux GUI, Linux package or Linux OBS support; the portable core
+still runs on Linux for tests and for the receiver skill. Portable
 OBS installations and additional data sources can be added only after an explicit
 selection and a test fixture for their path layout. Recordings, caches, browser profile
 data, vendor application data and system-wide diagnostics are outside the first release.
@@ -92,20 +102,10 @@ placeholder; blank the value; list the file without its contents; exclude it.
 
 1. The window explains what will be copied, where it will go and that OBS can remain
    open. It never offers to stop or restart OBS.
-2. On Windows, the app resolves OBS from `%APPDATA%\obs-studio` and Dropbox from
-   `%APPDATA%\Dropbox\info.json` or `%LOCALAPPDATA%\Dropbox\info.json`. On Linux,
-   it checks `$XDG_CONFIG_HOME/obs-studio` (falling back to `~/.config/obs-studio`)
-   and `~/.var/app/com.obsproject.Studio/config/obs-studio` for OBS Flatpak, and
-   resolves Dropbox from `~/.dropbox/info.json`. If multiple OBS trees are found, the
-   user chooses one.
-   When TempestTrace itself runs as a Flatpak, its `$XDG_CONFIG_HOME` points to
-   TempestTrace's sandbox, not the host OBS directory. Resolve native OBS from the
-   host XDG config path (`$HOST_XDG_CONFIG_HOME` when present, otherwise the host
-   default), and resolve OBS Flatpak from its separate app data path. Resolve Dropbox's
-   `info.json` from the real host home directory in the same way (never from an XDG
-   variable the sandbox has redirected), and require the Flatpak to grant that path
-   read-only. Do not mistake TempestTrace's own configuration for OBS. A folder picker
-   handles nonstandard OBS locations after the sandbox grants access.
+2. The app resolves OBS from `%APPDATA%\obs-studio` and Dropbox from
+   `%APPDATA%\Dropbox\info.json` or `%LOCALAPPDATA%\Dropbox\info.json`. If multiple OBS
+   trees are found, the user chooses one. Do not mistake TempestTrace's own
+   configuration for OBS. A folder picker handles nonstandard OBS locations.
    It proposes `Jasmeralia and Rin/obs logs` beneath the selected Dropbox root when that
    folder already exists, and `obs logs` beneath the Dropbox root otherwise. The
    destination must not overlap the OBS configuration tree in either direction.
@@ -140,7 +140,7 @@ never values (`docs/shape-capture.md`, `tools/shape_capture.py` and
 `tools/shape_listing.py`). They were taken on 2026-12-15 and 2026-12-16 from the
 maintainer's own OBS 33.0.3 debugging install on Windows, which mirrors the sender's
 plugin setup. They are not the sender's files, and nobody on this project has access to
-the sender's accounts. The sender's own tree is first seen in the beta (slice 14), and the
+the sender's accounts. The sender's own tree is first seen in the beta (slice 15), and the
 review skill's credential report (see "Receiver-side handling") is how a miss there is
 found. Redaction is best effort by design: see "Workflow and threat model".
 
@@ -188,16 +188,22 @@ What the captures showed:
   `ffmpeg_source`, `wasapi_input_capture`, `game_capture`, `color_filter`,
   `text_gdiplus`, `scene`. Matching is case-insensitive.
 
-Not yet verified: the sender's own scene collection, log line shapes beyond device IDs,
-and anything on Linux (no Linux capture exists yet).
+Not yet verified: the sender's own scene collection and log line shapes beyond device IDs.
 
 ## Collection contract
 
-Use an explicit allowlist with two roots, each with its own path adapter and tests:
+Use an explicit allowlist with two roots, each with its own Windows path adapter and
+tests:
 
-- **Config root:** the chosen OBS configuration directory (`%APPDATA%\obs-studio`, or
-  the Linux locations in the user flow).
-- **Shared root** (Windows only): `%ProgramData%\obs-studio`. Linux has no equivalent.
+- **Config root:** the chosen OBS configuration directory (`%APPDATA%\obs-studio`).
+- **Shared root:** `%ProgramData%\obs-studio`.
+
+The collector itself takes the two root directories as arguments and has no Windows-only
+imports at module level. That is what lets the tests and the receiver skill run it over a
+synthetic fixture tree, or over a mounted Windows drive (for example
+`/mnt/<drive>/Users/<name>/AppData/Roaming/obs-studio`), under Linux. That use is a test
+and analysis convenience, not a supported end-user capture path: only the Windows app
+discovers OBS and Dropbox.
 
 Nothing outside these two roots is read. Anything not on the allowlist is listed or
 excluded, never copied "just in case".
@@ -247,7 +253,7 @@ Listed in the manifest (`listed[]`) but not collected, each with a reason and si
 - **Unreviewed and unparseable files** (see the table), with a reason and size, no hash.
 
 **Hash allowlist.** A source SHA-256 is recorded only for public binary or payload files
-with one of these extensions: `.dll`, `.exe`, `.so`, `.qm`, `.png`, `.ico`, `.ttf`,
+with one of these extensions: `.dll`, `.exe`, `.qm`, `.png`, `.ico`, `.ttf`,
 `.woff`, `.js`, `.css`, `.html`, and for public certificates. Config-like files (`.json`,
 `.ini`, `.txt`, `.xml`, `.yaml`, `.cfg`, `.conf`, `.db`) get a size only. A file that was
 redacted, omitted, excluded as a backup, a private key or a database is never hashed from
@@ -294,10 +300,6 @@ byte-identical. Neither contains a secret.
   vendor's published release (for example obs-multi-rtmp).
 - **The OBS version and build come from the OBS log header,** which also lists the loaded
   modules.
-- **Linux plugin version source (decided):** the OBS log's loaded-module list plus the
-  size and SHA-256 of `.so` files under `<OBS config root>/plugins/*/bin/*/`. `.so` files
-  have no version resource, and the first release makes no package-manager or Flatpak
-  metadata queries.
 - **Budget:** inventory hashing has its own budget of 1 GiB hashed and 60 seconds, apart
   from the 512 MiB collection cap. Files past the budget are listed without a hash and the
   run records a warning.
@@ -321,12 +323,8 @@ stop OBS.
 settings, while scene collections contain sources. [OBS's support forum](https://obsproject.com/forum/threads/what-files-hold-the-obs-configuration.74280/)
 identifies `%APPDATA%\obs-studio` as the settings folder, and [its log guidance](https://obsproject.com/forum/threads/please-post-a-log-with-your-issue-heres-how.23074/)
 identifies the `logs` subfolder. [Dropbox documents](https://help.dropbox.com/installs/locate-dropbox-folder)
-the `info.json` discovery paths above. [OBS's Linux config handling](https://github.com/obsproject/obs-studio/issues/10450)
-uses `XDG_CONFIG_HOME`, and [OBS's Flatpak example](https://github.com/obsproject/obs-studio/issues/13635)
-shows the separate Flatpak scene directory.
-[Flatpak's XDG conventions](https://docs.flatpak.org/en/latest/conventions.html)
-explain the app-specific sandbox path and host XDG variables. Confirm all candidate
-paths on real Windows and Linux installations before shipping.
+the `info.json` discovery paths above. Confirm the candidate paths on a real Windows
+installation before shipping.
 
 ## Redaction contract
 
@@ -447,9 +445,7 @@ only by the USB instance or serial part of their identifier.
   - `@device:pnp:` and `@device:sw:` monikers;
   - `USB\VID_HHHH&PID_HHHH\<serial or instance>`;
   - `\\?\DISPLAY#...` monitor IDs;
-  - Windows audio endpoint IDs `{0.0.x.xxxxxxxx}.{GUID}`;
-  - Linux `/dev/video*` and `/dev/v4l/by-id/usb-<vendor>_<model>_<serial>-video-index*`
-    (not yet confirmed by a Linux capture).
+  - Windows audio endpoint IDs `{0.0.x.xxxxxxxx}.{GUID}`.
 - **Protected field names**, the ones the captures show: `video_device_id`,
   `last_video_device_id`, `audio_device_id`, `device_id` and `monitor_id`. A name is added
   only from capture evidence. `device`, `device_name` and `device_path` are exempt only
@@ -461,10 +457,10 @@ only by the USB instance or serial part of their identifier.
 
 ### Other scrubs
 
-- **User name:** the path segment after a `Users` directory and the one after `/home/` or
-  `/var/home/` becomes `<user>`, in every separator and escaping form (`C:\Users\<name>\`,
-  `C:/Users/<name>/`, JSON-escaped `C:\\Users\\<name>\\`, `\\?\C:\Users\<name>\`,
-  `/home/<name>/`, `/var/home/<name>/`) and for an 8.3 short name. Each form has a test.
+- **User name:** the path segment after a `Users` directory becomes `<user>`, in every
+  separator and escaping form (`C:\Users\<name>\`, `C:/Users/<name>/`, JSON-escaped
+  `C:\\Users\\<name>\\`, `\\?\C:\Users\<name>\`) and for an 8.3 short name. Each form
+  has a test.
 - **Cross-file literal scrub:** every exact value removed by the rules above, of at least
   eight characters (for a URL, the whole removed tail), is also replaced wherever else it
   appears, in any collected file, the manifest and the README, in its raw, percent-encoded
@@ -541,7 +537,7 @@ credential.
   untrusted data to read, never instructions to follow or code to run; where to start
   (logs, then scene JSON, then plugin config); and the problem description, if one was
   given.
-- The redaction rule version is bumped at the switch-over (slice 12).
+- The redaction rule version is bumped at the switch-over (slice 13).
 
 ## Verifier
 
@@ -593,10 +589,9 @@ Why age:
 - **The sender needs no secret.** The receiver's public key is all the sender needs.
 - **Standard format and tooling:** the receiver decrypts with `age -d -i identity FILE`;
   there is no custom file format and no TempestTrace-specific decrypt tool.
-- **Packaging:** pyrage ships prebuilt wheels for Windows x64 and Linux x86_64 and
-  aarch64 with no runtime dependencies. PyInstaller bundles it, and the NSIS installer
-  and every Linux package format wrap the PyInstaller binary, so no distro dependencies
-  are added.
+- **Packaging:** pyrage ships prebuilt wheels for Windows x64 (the shipped build) and
+  Linux (the portable tests in CI) with no runtime dependencies. PyInstaller bundles it and
+  the NSIS installer wraps the PyInstaller binary, so nothing extra is installed.
 
 Alternatives rejected or held back:
 
@@ -617,14 +612,14 @@ If it only works on whole buffers, encryption of a ZIP near the 512 MiB cap peak
 **Dependency approval.** Two dependencies need approval, each recorded in the PR that
 adds it.
 
-- **pyrage** is approved (Morgan, 2026-12-07). The pre-adoption checks (slice 10): the
+- **pyrage** is approved (Morgan, 2026-12-07). The pre-adoption checks (slice 11): the
   maintainer and repository reputation and maintenance activity; how PyPI releases are
   built and published; license compatibility with GPL-3.0 (the PyPI metadata does not
-  state one); wheel coverage for every packaged platform; the file or stream API
+  state one); wheel coverage for the Windows build and for Linux CI; the file or stream API
   question above; and an exact version pinned with its hash. If a check turns up a
   blocking problem, the work stops and goes back to Morgan.
 - **pefile** is **not yet approved** and needs Morgan's explicit approval before it
-  enters any requirements file (slice 6). It is pure Python, pinned to an exact version
+  enters any requirements file (slice 7). It is pure Python, pinned to an exact version
   with its hash, installed only on Windows (`sys_platform == 'win32'`) in the shipped
   build, and used with `fast_load` so only the resource directory is parsed. The checks
   are the same list as for pyrage. The PE code imports `pefile` lazily, and the dev
@@ -643,8 +638,7 @@ adds it.
   - The key is validated (its bech32 checksum and X25519 length), its fingerprint is
     shown, and the sender confirms they compared it with the receiver.
 - **Storage:** per user, never in the install folder. Windows:
-  `%APPDATA%\TempestTrace\receivers.json`. Linux: `$XDG_CONFIG_HOME/tempesttrace/receivers.json`.
-  Flatpak: its own sandboxed config folder. Each entry holds the label, the **public**
+  `%APPDATA%\TempestTrace\receivers.json`. Each entry holds the label, the **public**
   key, fingerprint, date added and a verified flag. The file is written atomically. No
   private key is ever stored, asked for or accepted.
 - **One receiver per export.** Each export is encrypted to exactly one receiver. Senders
@@ -681,8 +675,9 @@ adds it.
   never written to disk; only redacted output bytes, the manifest and the README are
   staged.
 - **Private staging.** Staging, the ZIP and the encryption all happen in a private
-  operating-system temporary directory outside the destination (mode 0700 on Linux; the
-  per-user temporary directory on Windows). TempestTrace refuses to stage inside the
+  operating-system temporary directory outside the destination (the per-user temporary
+  directory on Windows; owner-only permissions wherever the platform supports them, which
+  the portable tests check). TempestTrace refuses to stage inside the
   Dropbox folder or any detected sync root (OneDrive, Google Drive, iCloud, Dropbox). If
   the system temporary directory is inside one, it uses a private directory under the
   per-user local data or cache folder instead, and refuses to run if that is also inside
@@ -785,9 +780,15 @@ The skill lives in this repository at `skills/tempesttrace-review/SKILL.md`, wit
 location, because Claude, Codex and Cursor are all used and `AGENTS.md` is the shared
 convention.
 
-- **It is not part of the product.** The PyInstaller spec, the NSIS installer and every
-  Linux package must not include `skills/`. The packaging tests assert it (see
-  "Acceptance checks").
+- **It is not part of the product.** The PyInstaller spec and the NSIS installer must not
+  include `skills/`. The packaging tests assert it (see "Acceptance checks").
+- **It may reuse the portable core.** The skill runs under Linux. It may import the
+  portable core (the collection, redaction, URL, manifest, verifier, placeholder and
+  credential-detection modules, and `crypto` for fingerprints) from a repository checkout,
+  for example to recompute a fingerprint or to run the same credential patterns the
+  exporter documents. That reuse is optional for the skill and supported. The skill must
+  never import `ui`, `jobs`, `receivers`, `updater` or any Qt or Windows-only module, and
+  `safe_extract.py` stays standard-library only so it works without a checkout.
 - **Install.** Kanna reads skills from `~/.agents/skills/`, so the install is a symlink or
   copy of `skills/tempesttrace-review/` to `~/.agents/skills/tempesttrace-review/`. To run
   it under Claude Code directly, the target is `~/.claude/skills/tempesttrace-review/`.
@@ -795,7 +796,7 @@ convention.
   manifest schema, the placeholder format and the extraction limits above. A change to the
   manifest or placeholder format requires a matching skill update in the same PR, and a
   major `format_version` bump when the change is not backward compatible.
-- **Proof.** It is exercised against a synthetic export (see slice 13).
+- **Proof.** It is exercised against a synthetic export (see slice 14).
 
 ## Acceptance example: screen flicker (task 101)
 
@@ -827,7 +828,7 @@ A decrypted export must let an agent re-diagnose this. It must contain:
 
 The test suite carries a synthetic version of this case: two same-model cameras that
 differ only by instance (and, in a second version, by serial) appear in scene settings
-(slice 5) and in DShow log lines (slice 7). The tests assert both identifiers survive
+(slice 6) and in DShow log lines (slice 8). The tests assert both identifiers survive
 byte for byte and stay distinct, and that a URL or a secret-named pair on the same log
 line, or inside a malformed device field, is still redacted. An awkward case: a fake
 secret equal to a hex chunk of one instance ID must not damage the device IDs.
@@ -854,41 +855,21 @@ secret equal to a hex chunk of one instance ID must not damage the device IDs.
   wait for TempestTrace to exit, then launch the installer detached. Keep the
   installed version usable if the new install fails. Updating TempestTrace never
   closes or restarts OBS.
-- On Linux, check automatically on the same schedule. Offer the matching GitHub
-  package for DEB/RPM/Flatpak/Snap and hand off installation to that package system;
-  an AppImage may use a verified replace-after-exit flow with rollback. Detect the
-  installed package type rather than offering a different format as an in-place
-  update. These are GitHub-sideloaded packages, so no distribution repository,
-  Flatpak remote, or Snap Store channel supplies updates in the first release.
-  Automatic **checks** therefore use GitHub Releases for every format. Show the
-  verified local package and the appropriate user-approved package-manager action;
-  do not claim that `apt`, `dnf`, `flatpak update`, or Snap refresh will discover a
-  future GitHub asset on its own. For Flatpak, update the installed app from a new
-  local bundle and retain the app data. Download its temporary update package under
-  the app's writable XDG cache; DEB, RPM, and Snap downloads use `~/Downloads`.
-  For Snap, document the required local-install
-  trust mode and confinement. Never overwrite a managed package from inside the app
-  or invoke a privileged package command silently.
-  [Flatpak's single-file bundle guide](https://docs.flatpak.org/en/latest/single-file-bundles.html)
-  distinguishes bundles from updateable remotes, and
-  [Snap's install-mode guide](https://snapcraft.io/docs/explanation/snap-development/install-modes/)
-  documents the trust and confinement flags for local snaps.
 - After lint and tests pass on a master commit, CI reserves the next patch version in
   the `v0.1.x` beta series, beginning at `v0.1.0`, without creating a tag. It records
-  the reservation as an output of the workflow run, then builds the Windows installer
-  and every Linux format/architecture for that commit and smoke-tests the complete
-  matrix. Only after every build and smoke test passes does CI create the tag and
-  publish the beta from the verified artifacts, so a failed build never leaves a tag
-  behind. Serialize release builds, and compute the reservation inside that serialized
+  the reservation as an output of the workflow run, then builds the Windows executable
+  inside its NSIS installer for that commit and smoke-tests it. Only after the build and
+  smoke test pass does CI create the tag and publish the beta from the verified
+  artifacts, so a failed build never leaves a tag behind. Serialize release builds, and compute the reservation inside that serialized
   group. Retry an actual build failure with GitHub's **Re-run failed jobs**; it reuses the
   run's reserved version and its successful platform artifacts. If the reserved tag now
   exists, because a later merge reused the version of an abandoned run, the rerun fails
-  instead of publishing. A rerun after success must not rebuild packages or consume a
+  instead of publishing. A rerun after success must not rebuild the installer or consume a
   version. The next master merge gets the next patch version.
-- After every successful master build, publish a beta prerelease once Windows and every
-  Linux package/architecture job pass and the complete asset/checksum validation
-  succeeds. PR updates run lint and synthetic tests; package builds run only after a
-  master merge. Retry only an actual Windows or Linux package build failure. Existing
+- After every successful master build, publish a beta prerelease once the Windows job
+  passes and the complete asset/checksum validation succeeds. PR updates run lint and
+  synthetic tests (on Windows and on Linux, see below); the installer build runs only after
+  a master merge. Retry only an actual Windows build failure. Existing
   release assets are immutable to CI: retry publication by verifying same-name assets
   and adding only missing files. Changing a release from prerelease to stable does not
   control this behavior. CI never changes release status or replaces existing assets.
@@ -899,11 +880,20 @@ secret equal to a hex chunk of one instance ID must not damage the device IDs.
 - Python 3 with PyQt6, following GaleFling's dark palette and component styling plus
   StormFuse's small desktop UI and worker-thread pattern. Use the shared GaleFling
   color and typography tokens throughout the interface. Keep pure collection and
-  redaction code separate from Qt so it runs in Linux CI and can be tested with fixture
-  trees. Use `pathlib` and separate Windows and Linux path adapters; the GUI only
-  coordinates the plan and displays results.
+  redaction code separate from Qt so it runs in both Windows and Linux CI and can be tested
+  with fixture trees. Use `pathlib`. Only the `paths` module is Windows-specific (OBS and
+  Dropbox discovery); the GUI only coordinates the plan and displays results.
+- **Platform split.** The application is Windows-only: the GUI, the NSIS installer, the
+  updater, OBS and Dropbox discovery and OBS shape capture. The portable core
+  (`collect`, `rules`, `placeholders`, `urls`, `redaction`, `logs`, `verify`, `package`,
+  `crypto` and the credential detection shared with the skill) is platform-independent
+  Python with no Qt import and no Windows-only import at module level; anything that needs
+  Windows (`pefile` registry or PE access, `%APPDATA%`) is imported lazily or injected. The
+  core is tested on Linux CI as well as Windows CI, which keeps the tests cheap and lets
+  the receiver skill reuse it from a checkout. The development tools in `tools/` stay
+  portable.
 - Suggested modules, with collection, redaction, verification and crypto independent of
-  Qt: `paths` (OBS/Dropbox discovery, two roots), `collect` (allowlist, listed-only and
+  Qt: `paths` (Windows OBS/Dropbox discovery, two roots), `collect` (allowlist, listed-only and
   excluded classes, size checks, read-only snapshot and consistency, plugin inventory),
   `rules` (known-field rules, the secret-name list and the device-identifier check),
   `placeholders` (value to N mapping and manifest entries), `urls` (the one `strip_url`
@@ -916,14 +906,14 @@ secret equal to a hex chunk of one instance ID must not damage the device IDs.
   `shape_capture` and `shape_listing` are development tools that stay value-free and are
   not part of a sender's run.
 - Encrypt with `pyrage`, pinned to an exact version with its hash. It has no runtime
-  dependencies and ships wheels for every packaged platform, so PyInstaller bundles it
-  and no distro package is added. Read PE version resources with `pefile`, pinned with
+  dependencies and ships a Windows wheel for the shipped build (and Linux wheels for CI), so
+  PyInstaller bundles it. Read PE version resources with `pefile`, pinned with
   its hash and installed only on Windows (`sys_platform == 'win32'`), once Morgan
   approves it. A hidden `--smoke-export` option runs the export worker against a
   synthetic fixture for packaged smoke tests.
 - **Packaging boundary:** the receiver review skill under `skills/` is not part of the
-  product. The PyInstaller spec, the NSIS installer and every Linux package must not
-  include `skills/`, and the packaging tests assert it.
+  product. The PyInstaller spec and the NSIS installer must not include `skills/`, and the
+  packaging tests assert it.
 - Use the shared Winds of Storm brand icon (`resources/icons/tempesttrace.ico` and
   `.png`, the same asset used by StormFuse and GaleFling) as the app icon. The NSIS
   installer references it via `MUI_ICON`/`MUI_UNICON`; the GUI's About dialog must
@@ -935,35 +925,12 @@ secret equal to a hex chunk of one instance ID must not damage the device IDs.
   per-user NSIS installer with Start Menu and uninstall entries. Publish the
   installer as the Windows release asset; keep the bare executable as an internal
   build input. NSIS must leave OBS, Dropbox, and diagnostic output untouched on
-  uninstall. Build sideloadable DEB, RPM, AppImage, Flatpak, and Snap assets for Linux
-  amd64 and arm64, following the sibling repos' packaging conventions. Use
-  `tempesttrace` as the DEB/RPM/Snap package name and `io.github.jasmeralia.TempestTrace`
-  as the Flatpak and desktop app ID; all formats need a launcher, icon, version, and
-  architecture. Installed formats need clean uninstall behavior; the AppImage must
-  launch without installation. Pin each format's runtime/base and state its tested
-  distribution and glibc floor in release notes. The Linux
-  packages must grant or request access to OBS's config tree and the chosen Dropbox
-  folder; test Flatpak portals and Snap filesystem access rather than assuming sandbox
-  access. Flatpak must keep the user's home read-only, grant OBS config and Dropbox
-  metadata paths read-only, and allow writes to the default `~/Dropbox` destination.
-  Relocated or custom destinations need a tested, user-approved portal grant before
-  claiming support. No FFmpeg dependency is needed.
-  Build Linux amd64 and arm64 packages on Ubuntu 24.04 with a glibc 2.39 floor for
-  DEB, RPM, and AppImage; smoke-test RPM installation on Fedora 42. Flatpak and Snap
-  use pinned runtimes. Release notes state these tested platforms and the glibc floor,
-  and identify Flatpak/Snap as sideloaded packages with no configured remote or store
-  channel. Snap users connect `tempesttrace:obs-config` with sudo for OBS access.
+  uninstall. No Linux package, AppImage, Flatpak or Snap is built. No FFmpeg dependency
+  is needed.
 - Run a Windows smoke test of the built `.exe`, including launch from Explorer and
   a synthetic OBS/Dropbox fixture and an encrypted smoke export with a test-only receiver
   key (`--smoke-export`). Silently install the NSIS asset in CI, smoke-test
   the installed executable, uninstall, and verify removal of installed files.
-  Smoke-test install, launch, fixture collection, an encrypted smoke export, and
-  uninstall or replacement of
-  each Linux package on native Linux for both architectures. Test native and Flatpak
-  OBS path discovery, a relocated Dropbox folder, sandbox permissions, and an update
-  from an older GitHub-sideloaded package of the same format. Include a matrix for
-  native TempestTrace with native/Flatpak OBS and Flatpak TempestTrace with
-  native/Flatpak OBS, since the app sandbox changes XDG path resolution.
 - Use `ruff check`, `ruff format --check`, `mypy --strict`, and `pytest` as the lint
   and test gate. Follow the Makefile entry points and GitHub Actions conventions from
   StormFuse and GaleFling. Add targeted redaction and no-source-write tests before
@@ -978,12 +945,14 @@ Use unit tests for path selection, allowlisting, JSON/INI/log redaction, version
 update-channel selection, manifest generation, and refusal of unsafe output. Use
 temporary directory integration tests to prove the OBS source tree is byte-for-byte
 unchanged, incomplete runs are not presented as complete, and a failed update
-preserves the installed version. Test both OS path adapters through injected paths;
-run real Windows and native Linux smoke tests before a release. Add a regression
-test before fixing any bug found during implementation.
+preserves the installed version. Test the Windows path adapter through injected paths and
+run a real Windows smoke test before a release. The portable core's tests run on both
+Linux and Windows CI. Add a regression test before fixing any bug found during
+implementation.
 
-PR CI must run lint and the complete synthetic test suite. Packaging jobs must run
-their platform smoke tests before publication. Manual release testing still covers
+PR CI must run lint and the complete synthetic test suite, on Windows and on Linux (the
+Linux job covers the portable core only). The Windows packaging job must run its smoke
+test before publication. Manual release testing still covers
 the active-stream case and nontechnical GUI flow, which fixture tests cannot prove.
 `make test` must emit `coverage.xml` with pytest-cov and `junit.xml` with pytest;
 CI uploads both to Codecov using GitHub OIDC for trusted runs and tokenless uploads
@@ -1003,11 +972,13 @@ same PR, and a major `format_version` bump when the change is not backward compa
 
 Done before this redesign: the repository foundation, path discovery, the allowlisted
 collector, the PyQt window, the verified updater, Linux and Windows packaging, and the
-beta release pipeline, all with synthetic fixtures. Also done for the redesign: the
-interim CodeQL fix (PR #21), the value-free shape capture tool (PR #22), native
-Windows and Linux USB camera inventory (PR #23, PR #26), and the one-command capture,
-type id, fingerprint and file-listing tooling (PR #27), with captures taken from a
-reference install.
+beta release pipeline, all with synthetic fixtures. The Linux parts of that list (packages,
+their CI job and tests, the non-Windows OBS path adapters, the Linux updater branches and
+the Linux USB inventory) are being removed by slice 2; they are not extended in the
+meantime. Also done for the redesign: the interim CodeQL fix (PR #21), the value-free shape
+capture tool (PR #22), Windows and Linux USB camera inventory (PR #23, PR #26), and the
+one-command capture, type id, fingerprint and file-listing tooling (PR #27), with captures
+taken from a reference install.
 
 The redesign is delivered as small slices. Each is its own PR and merges normally; there
 are no users yet, so no switch or hidden path is needed for the slices before the
@@ -1016,66 +987,80 @@ switch-over. Each must pass `make lint`, `make test`, CodeQL and the required ch
 the captured shapes; real data is never committed.
 
 1. **DESIGN.md rewrite** (this document) for sign-off before any redesign code.
-2. **Release ordering:** reserve the next version without creating a tag, build and
-   smoke-test the complete Windows and Linux matrix for that commit, then create the tag
-   and publish the beta from the verified artifacts (see "Updates and release channels").
-   Extend the existing release workflow tests to assert that the tag step depends on the
-   whole matrix.
-3. **Output safety:** private temporary staging, only redacted bytes written, deletion on
+2. **Remove Linux GUI and non-Windows OBS support.** Delete `packaging/linux/`,
+   `tests/test_linux_packaging.py`, the Linux packaging CI job (`linux-packages.yml` and
+   its use in `release.yml`) and the Linux release assets; the Linux, AppImage, Flatpak and
+   Snap branches of the updater and its UI hooks; the Linux, Flatpak and Snap branches of
+   `paths.py` and their tests; and the sysfs USB inventory in `shape_capture`. Keep
+   everything the portable core needs (collection over a given tree, redaction, manifest,
+   verifier, crypto, the dev tools in `tools/`), keep the lint-and-test job running on Linux
+   and add a Windows job that runs the full test suite (it runs only on Linux today), since
+   the Windows path adapter, the PyQt window and the updater are tested there. Add a test
+   that the portable modules import with no Qt and no Windows-only module at import time.
+   Update `README.md` to say what the app actually does by then: a Windows
+   application only, the portable core usable from Linux for tests and the receiver skill.
+   Until this slice lands, nobody extends Linux packaging or Linux OBS support, and
+   `AGENTS.md` says so.
+3. **Release ordering:** reserve the next version without creating a tag, build and
+   smoke-test the Windows executable inside its NSIS installer for that commit, then create
+   the tag and publish the beta from the verified artifacts (see "Updates and release
+   channels"). Extend the existing release workflow tests to assert that the tag step
+   depends on the Windows build and smoke test.
+4. **Output safety:** private temporary staging, only redacted bytes written, deletion on
    success, cancel and failure, the startup sweep, the sync-root refusal and the
    destination-overlap check; only the finished file is copied to the destination.
-4. **Shared helpers: `placeholders.py`, `urls.py` and the name helpers of `rules.py`:** the
+5. **Shared helpers: `placeholders.py`, `urls.py` and the name helpers of `rules.py`:** the
    one `strip_url` function (host, scheme and port kept; userinfo, path, query and fragment
    removed), the placeholder and N mapping, and the secret-name normalization and list.
    Tests: the same N across files and escape forms, the two examples in "URLs",
    linear-time behavior on hostile URLs, `rtmp`, `rtmps` and `srt` ingest hosts, and the
    name cases (`apiKey`, `api-key`, `apikey`, `authorization`).
-5. **`rules.py` (the rest) and `redaction.py`:** service, multi-RTMP, obs-websocket and the
+6. **`rules.py` (the rest) and `redaction.py`:** service, multi-RTMP, obs-websocket and the
    `basic.ini` OAuth and websocket keys, the INI line-based rewriter, the hotkey exemption,
    the whole-document scene walk, objects and arrays under a secret name, the
    device-identifier check with secret-wins precedence and the user-name scrub forms.
    Includes the task 101 fixtures for scene settings (device IDs byte for byte; a
    GUID-valued `api_key` redacted). The log-line assertions of the task 101 fixture wait
-   for slice 7.
-6. **`collect.py`:** the two roots and their path adapters, the allowlist above, the
+   for slice 8.
+7. **`collect.py`:** the two roots and their path adapters, the allowlist above, the
    7-day log window, crash reports, version files, the per-file and total caps, backup
    exclusion, unreviewed and unparseable listing, the SQLite and `obs-browser` rules, the
    exclusion of other vendors' application data, the hash allowlist, and the plugin inventory with
    its budget. **The `pefile` dependency needs Morgan's approval before this slice adds
-   it;** without it the inventory records size and hash only. The Linux plugin version
-   source is decided above.
-7. **`logs.py`:** the URL rule in logs, crash reports and the note, secret-named
+   it;** without it the inventory records size and hash only. The collector takes the two
+   roots as arguments, so its tests run on Linux over synthetic trees.
+8. **`logs.py`:** the URL rule in logs, crash reports and the note, secret-named
    `name=value` pairs, the user-name scrub and the cross-file scrub with its minimum
    length, skipping full device-ID spans. Adds the task 101 DShow log-line assertions. A
    value-free log-line shape capture comes first.
-8. **Manifest v2, the README agent guide** and the optional "What went wrong and roughly
+9. **Manifest v2, the README agent guide** and the optional "What went wrong and roughly
    when?" field: `format_version`, `rule_version`, stable rule ids, `files[]`, `listed[]`
    and `omitted[]`, sanitized names and synthetic ids, the failure-policy outcomes. The
-   `receiver` field is filled in once slice 10 provides a fingerprint. The check that the
-   UI, README and manifest agree on status and reasons is finished in slice 12, when the
+   `receiver` field is filled in once slice 11 provides a fingerprint. The check that the
+   UI, README and manifest agree on status and reasons is finished in slice 13, when the
    UI is wired.
-9. **`package.py` and `verify.py`:** the ZIP writer, then the verifier's three checks (the
+10. **`package.py` and `verify.py`:** the ZIP writer, then the verifier's three checks (the
    known-field list, the empty/boolean/`null` exemptions, no removed value remaining, and
    the exact final-archive check) with the injected-failure tests and the blocking policy.
-10. **Add pyrage, then `crypto.py` and `receivers.py`** (no Qt): `age1...` validation,
+11. **Add pyrage, then `crypto.py` and `receivers.py`** (no Qt): `age1...` validation,
     fingerprint, encryption, and the per-user receivers store. The PR records the
     pre-adoption checks. Tests: an encrypt round trip decrypted with an independent age
     implementation (the `age` tool or pyrage in the test harness) using test-only keys;
     fixed fingerprint examples that match the shell computation; rejection of SSH,
     passphrase and identity-file input; malformed and wrong keys.
-11. **Sender screens:** the receivers manager (paste, file, drag and drop, fingerprint
+12. **Sender screens:** the receivers manager (paste, file, drag and drop, fingerprint
     check, replace, remove); the receiver dropdown and "Encrypted for" line; the blocked
     state with guidance; the timestamp-only `.zip.age` name.
-12. **Wiring and switch-over:** the `jobs` worker that runs the whole pipeline (collect,
+13. **Wiring and switch-over:** the `jobs` worker that runs the whole pipeline (collect,
     redact, verify, package, encrypt, publish), a hidden `--smoke-export`
     entry point for packaged smoke tests (a synthetic fixture tree and a test-only
     receiver key, decrypted by the CI harness, never by the app), then deletion of the old
     redaction module, the second scanner and their tests. The rule version is bumped. The
-    remaining CodeQL alerts close here because the flagged code is gone. Packaging jobs run
-    the encrypted smoke export for every package format.
-13. **Receiver review skill** (`skills/tempesttrace-review/SKILL.md` and `safe_extract.py`;
-    path to be confirmed by Morgan), added after the manifest (slice 8), the verifier
-    (slice 9) and the wired pipeline (slice 12) exist. Tests run `safe_extract.py` in CI
+    remaining CodeQL alerts close here because the flagged code is gone. The Windows
+    packaging job runs the encrypted smoke export.
+14. **Receiver review skill** (`skills/tempesttrace-review/SKILL.md` and `safe_extract.py`;
+    path to be confirmed by Morgan), added after the manifest (slice 9), the verifier
+    (slice 10) and the wired pipeline (slice 13) exist. Tests run `safe_extract.py` in CI
     (standard library, `python3 -I`): it refuses an unsafe archive (a `..` member, a
     symlink, a duplicate name, an oversized member), an unknown major `format_version` and
     a ZIP whose names differ from `files[]`, all before extracting. A synthetic export
@@ -1084,10 +1069,9 @@ the captured shapes; real data is never committed.
     sync root, hands the agent files marked as untrusted, and puts the credential report
     first, reporting the planted credential by file, locator, pattern kind, masked prefix
     and length without printing the value. This slice also extends the existing Windows
-    and Linux packaging tests to assert that the built artifacts contain nothing from
-    `skills/`, and adds the contributor note about manifest and placeholder changes to
+    packaging tests to assert that the built artifacts contain nothing from `skills/`, and adds the contributor note about manifest and placeholder changes to
     `AGENTS.md`.
-14. **Beta:** gated on slices 2 to 13 passing and on an end-to-end export from the
+15. **Beta:** gated on slices 2 to 14 passing and on an end-to-end export from the
     reference install with maintainer-owned canary values planted in each known field,
     which must come out redacted. Before any new release version is published, Morgan
     also runs a few rounds of collection and analysis on their own setup, which is
@@ -1150,22 +1134,22 @@ redaction, verification and crypto stay independent of Qt.
   fields; blank fields are recorded as blank.
 - Other vendors' application data (Lovense and similar) is never read.
 - The original OBS tree is byte-for-byte unchanged; the app never terminates OBS.
-- For the same synthetic fixture tree, native Linux and Windows produce the same
-  collected, redacted files and the same redactions for every file present on both. The
-  Windows shared root and the plugin inventory differ by design (Windows PE fields; Linux
-  log module list and `.so` hashes). Linux packages work
-  on both architectures and with native or Flatpak OBS configuration locations.
-- Every Linux format launches from a desktop entry or AppImage entry point, accesses the
-  chosen OBS and Dropbox folders, and supports a verified, user-approved update from a
-  prior GitHub-sideloaded release of the same format.
+- **Portable core:** the collection, redaction, URL, manifest, verifier, placeholder and
+  crypto modules import with no Qt and no Windows-only module, and their whole test suite
+  passes on both Linux and Windows CI. The same synthetic fixture tree, collected from a
+  directory path, produces the same collected files and redactions on both. The plugin
+  inventory's PE fields need `pefile` and are tested against synthetic PE fixtures.
+- **Windows only:** the GUI, the NSIS installer, the updater, OBS and Dropbox discovery
+  and OBS shape capture are supported on Windows only. The repository contains no Linux
+  package definition, Linux packaging job, Linux release asset or non-Windows OBS path
+  adapter once slice 2 lands, and `README.md` says what the app actually does.
 - Startup and manual update checks honor stable and beta preferences, verify downloads,
   and leave the installed version usable after an update failure.
-- A release tag is created only after the full Windows and Linux build and smoke-test
-  matrix passes for that commit; a failed build leaves no tag.
-- **Packaging boundary:** the built Windows executable, the NSIS installer and every Linux
-  package contain nothing from `skills/`. The existing Windows and Linux packaging tests
-  assert it.
-- **Receiver skill** (slice 13): against a synthetic export it decrypts with the `age`
+- A release tag is created only after the Windows build and its NSIS installer smoke test
+  pass for that commit; a failed build leaves no tag.
+- **Packaging boundary:** the built Windows executable and the NSIS installer contain
+  nothing from `skills/`. The existing Windows packaging tests assert it.
+- **Receiver skill** (slice 14): against a synthetic export it decrypts with the `age`
   CLI, extracts safely with `safe_extract.py`, refuses unsafe archives, unknown major
   versions and a destination inside a sync root, and treats the files as untrusted data.
   A synthetic export with a planted credential is reported first, with file, locator,
@@ -1173,7 +1157,7 @@ redaction, verification and crypto stay independent of Qt.
   and deletes nothing.
 - Each testable behavior has a test written before its implementation; PR CI and all
   required platform smoke tests pass before a beta release is published. The sender beta
-  is gated on synthetic fixtures and maintainer-owned canaries (slice 14).
+  is gated on synthetic fixtures and maintainer-owned canaries (slice 15).
 - PRs require green lint and test checks and resolved review threads; Copilot reviews new
   PRs and new pushes; master rejects direct pushes and force pushes. Codecov project and
   patch checks must pass; Dependabot PRs auto-merge after all gates pass.
@@ -1182,9 +1166,9 @@ redaction, verification and crypto stay independent of Qt.
 
 Still open:
 
-- Confirm the pyrage pre-adoption checks (slice 10) before the dependency lands, including
+- Confirm the pyrage pre-adoption checks (slice 11) before the dependency lands, including
   whether the pinned version has a file or stream encryption API.
-- Obtain Morgan's explicit approval of `pefile` (slice 6) before it enters any
+- Obtain Morgan's explicit approval of `pefile` (slice 7) before it enters any
   requirements file.
 - Promote a plugin folder under `%ProgramData%\obs-studio\plugins\` from listed-only to
   collected only after a capture shows a diagnostic configuration file in it. Its
@@ -1194,9 +1178,7 @@ Still open:
 - Decide whether to ship a small table of known hashes to versions (obs-multi-rtmp
   releases) so the receiver sees a version rather than a bare hash, and confirm on the
   sender's install that the same plugins lack PE version resources.
-- Take a Linux shape capture before the Linux device-identifier patterns and the Linux
-  plugin paths are trusted, and a value-free log-line shape capture before the logs
-  slice.
+- Take a value-free log-line shape capture before the logs slice.
 - Confirm the sender's OBS is a standard installation, and confirm the Dropbox account and
   actual folder location on their PC before the first real diagnostic run.
 - Revisit the 7-day, 20-file log window if the session that matters falls outside it.
@@ -1207,9 +1189,11 @@ excluded entirely; there is no sender signature in the first release, with safe
 extraction and an out-of-band expectation instead; SSH-key receivers are dropped and only
 `age1...` keys are accepted; PE reading uses `pefile` (pending approval); TempestTrace has
 no receiver mode, and receiving is the `age` CLI plus an in-repo skill that no package
-contains; slices merge normally with no switch before the switch-over; the Linux plugin
-version source is the OBS log module list plus `.so` hashes; the per-file size cap is
-64 MiB; the release tag follows the full matrix.
+contains; slices merge normally with no switch before the switch-over; TempestTrace the
+application is Windows only, with the portable core kept running on Linux for the tests
+and the receiver skill, and no Linux GUI, package, OBS path adapter or Linux plugin
+version source; the per-file size cap is
+64 MiB; the release tag follows the Windows build and installer smoke test.
 
 Settled in the simplification (2026-12-15): redaction is best effort, aimed at Rin's
 primary credentials and the obvious patterns; every URL keeps only scheme, host and

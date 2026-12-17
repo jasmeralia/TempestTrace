@@ -18,12 +18,13 @@ discovered bug.
 Windows is the supported application platform: the GUI, the NSIS installer, the updater,
 collecting from OBS and capturing shapes from OBS. Linux is a supported platform for the
 portable core (collection over a given directory tree, redaction, URL stripping,
-manifest, verifier, age encryption and credential detection), for the tests and for the
-receiver skill, which runs under Linux and may import the core from a checkout. Safe
-extraction is `skills/tempesttrace-review/safe_extract.py`; it is not part of the
+manifest, verifier and age encryption), for the tests and for the receiver skill, which runs
+under Linux and may import the core from a checkout. Safe extraction and credential
+detection live in `skills/tempesttrace-review/` (standard library); they are not part of the
 importable core or the app. Keep the core free of Qt and of Windows-only imports at module
-level, and keep `tools/` portable. Running the collector from Linux over synthetic fixtures or
-a mounted Windows drive is a test and analysis convenience, not a supported end-user path.
+level, and keep `tools/` portable. Running the collector from Linux over synthetic fixtures
+or a mounted Windows drive is a test and analysis convenience, not a supported end-user
+path.
 
 The repository still contains Linux packaging (`packaging/linux/`,
 `tests/test_linux_packaging.py`, the Linux packaging CI job), the non-Windows OBS path
@@ -48,6 +49,14 @@ PRs require `Lint & Test`, `codecov/project`, and `codecov/patch`. Keep pytest-c
 the dedicated `DEPENDABOT_MERGE_TOKEN` Dependabot secret so its master merge triggers
 release CI. Configure it in Settings → Secrets and variables → Dependabot; an Actions
 secret is not exposed to Dependabot-triggered workflows.
+
+## Scope discipline
+
+Build for what the maintainer specified, and do not add providers, platforms, checks or
+mechanisms for hypothetical cases: only Dropbox was named, so there is no handling of other
+sync providers, and the files are encrypted, so the destination folder does not need
+policing beyond keeping it out of the collection roots. When a review suggests a new
+mechanism, ask the maintainer before adding it.
 
 ## Redaction principle
 

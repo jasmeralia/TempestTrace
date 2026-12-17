@@ -10,10 +10,10 @@ say what changes in each.
 TempestTrace is a Windows application. The GUI, the NSIS installer, the updater,
 collection from OBS and shape capture from OBS are supported on Windows only. The
 portable core (collection over a given directory tree, redaction, URL stripping, manifest,
-verifier, age encryption and credential detection) stays platform independent Python and keeps
-running under Linux CI, so the receiver skill and the tests can use it. The repository still
-contains Linux packaging, its CI job and the non-Windows OBS path adapters; slice 2 deletes
-them. Until it lands, nobody should extend Linux packaging or Linux OBS support.
+verifier and age encryption) stays platform independent Python and keeps running under Linux CI,
+so the receiver skill and the tests can use it. The repository still contains Linux packaging,
+its CI job and the non-Windows OBS path adapters; slice 2 deletes them. Until it lands, nobody
+should extend Linux packaging or Linux OBS support.
 
 CI publishes a beta prerelease only after the Windows executable is built and smoke-tested
 inside its NSIS installer; hands-on installation, collection, update and streaming checks
@@ -60,8 +60,8 @@ data, vendor application data and system-wide diagnostics are outside the first 
 - **Receiver** (for example Morgan): creates an age key pair with `age-keygen`, keeps the
   identity file under their own control and sends the sender the public `age1...` key.
   After asking the sender to run an export, the receiver decrypts the file with the `age`
-  tool into a local folder outside every sync root, extracts it safely and points an AI
-  agent at it. All of that happens outside TempestTrace.
+  tool, extracts it safely into a private local folder and points an AI agent at it. All of that
+  happens outside TempestTrace.
 - The tool is general-purpose. Any sender can send to any receiver. There is no
   built-in receiver key. Rin to Morgan is the target case, not a hard-coded
   relationship.
@@ -105,11 +105,12 @@ placeholder; blank the value; list the file without its contents; exclude it.
 2. The app resolves OBS from `%APPDATA%\obs-studio` and Dropbox from
    `%APPDATA%\Dropbox\info.json` or `%LOCALAPPDATA%\Dropbox\info.json`. Do not mistake
    TempestTrace's own configuration for OBS. A folder picker handles nonstandard OBS locations.
-   It proposes `Jasmeralia and Rin/obs logs` beneath the selected Dropbox root when that folder
-   already exists, and `obs logs` beneath the Dropbox root otherwise. The destination must pass
-   the overlap check in "Output safety and layout". If either path cannot be resolved or the
-   destination is not writable, show a clear error and a folder picker; never silently choose a
-   different destination. The destination preview remains visible before Run.
+   Dropbox is looked up only to propose a default destination: `Jasmeralia and Rin/obs logs`
+   beneath the selected Dropbox root when that folder already exists, and `obs logs` beneath the
+   Dropbox root otherwise. The destination may be any folder that passes the overlap check in
+   "Output safety and layout". If either path cannot be resolved or the destination is not
+   writable, show a clear error and a folder picker; never silently choose a different
+   destination. The destination preview remains visible before Run.
 3. The sender picks a receiver from a dropdown that remembers the last one used. The
    window shows "Encrypted for: `<label>` · fingerprint `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`"
    before Run and on the result screen. With no receiver configured, Run is blocked and
@@ -549,8 +550,8 @@ both) asserts the two lists agree. It checks three things:
   own locators), and every placeholder N appears in the manifest;
 - **the final archive matches the verified set exactly.** Before encryption the ZIP is
   re-read, and its member names and bytes must equal the verified set; an extra, missing or
-  altered member fails the check. The ZIP must also pass the receiver's name, count, size and
-  ratio limits (see "Receiver-side handling").
+  altered member fails the check. The ZIP must also pass the receiver's name, count and size
+  limits (see "Receiver-side handling").
 
 The verifier has no heuristic scan of its own. If any check fails, the export is blocked;
 there is no partial rescue and no re-scrub cycle. Tests inject failures: the redactor skips
@@ -676,16 +677,8 @@ adds it.
   never written to disk; only redacted output bytes, the manifest and the README are
   staged.
 - **Private staging.** Staging, the ZIP and the encryption all happen in a private
-  operating-system temporary directory outside the destination (the per-user temporary
-  directory on Windows; owner-only permissions wherever the platform supports them, which
-  the portable tests check). TempestTrace refuses to stage inside the
-  Dropbox folder or any detected sync root (OneDrive, Google Drive, iCloud, Dropbox). If
-  the system temporary directory is inside one, it uses a private directory under the
-  per-user local data or cache folder instead, and refuses to run if that is also inside
-  one. Sync roots come from Dropbox's `info.json`, the `OneDrive`, `OneDriveConsumer` and
-  `OneDriveCommercial` variables, and the default Google Drive (`%USERPROFILE%\My Drive`,
-  `%USERPROFILE%\Google Drive`) and iCloud (`%USERPROFILE%\iCloudDrive`) folders; tests inject
-  each source.
+  operating-system temporary directory (the per-user temporary directory on Windows; owner-only
+  permissions wherever the platform supports them, which the portable tests check).
 - **Publication.** Only the finished ciphertext is copied into the destination, as
   `TempestTrace-<timestamp>.zip.age.incomplete`, created exclusively (never opened over an
   existing file; a numeric suffix is added if either the final or the `.incomplete` name is
@@ -723,10 +716,8 @@ contains this code.
   decrypts it to a ZIP; the skill runs it with its output capped at 1 GiB, inside the private
   output folder. The skill needs only the `age` CLI, `python3 -I` and the extraction limits
   below. It never needs any secret belonging to the sender.
-- **Where plaintext may go.** Decrypted output is written only under a local directory
-  that is not inside a sync root (Dropbox, OneDrive, Google Drive, iCloud). The skill
-  resolves links and refuses a destination inside one, and defaults to a directory under
-  `${XDG_DATA_HOME:-~/.local/share}` that no sync client watches.
+- **Where plaintext goes.** The skill extracts into a private local folder, not beside the
+  `.age` file.
 - **Expect the file.** The receiver looks in the Dropbox folder only after asking the
   sender to run an export, and expects a new file to appear then. A file that appears
   unasked is not opened. This out-of-band check is the second control for the missing
@@ -740,8 +731,7 @@ contains this code.
   - no symlinks, hard links, devices, directory entries or other non-regular files;
   - no duplicate names (including names that differ only by case) and no name used as both a
     file and a directory;
-  - at most 20,000 members, 512 MiB each and 1 GiB in total expanded, and a compression ratio of
-    at most 200:1 for any member above 1 MiB.
+  - at most 20,000 members, 512 MiB each and 1 GiB in total expanded.
 
   It then reads `manifest.json` and, **before** extracting anything, checks that the major
   `format_version` is known and the member names are exactly `README.txt`, `manifest.json` and
@@ -755,9 +745,9 @@ contains this code.
 ### Credential report
 
 Sender-side redaction is best effort, so detection happens here. While analysing an export,
-the skill **must** scan every extracted file for credential-like content and report each
-hit as a "possible unredacted credential". Placeholders (`<REDACTED:...>`) are never hits.
-Patterns, each reported with its kind:
+the skill **must** run `credential_report.py` to scan every extracted file for credential-like
+content and report each hit as a "possible unredacted credential". Placeholders
+(`<REDACTED:...>`) are never hits. Patterns, each reported with its kind:
 
 - opaque long tokens (a single run of 24 or more letters, digits and `-_.~+/=` with both
   letters and digits) and JWTs (`eyJ...` with two dots);
@@ -781,19 +771,18 @@ release can redact it.
 ### The review skill
 
 The skill lives in this repository at `skills/tempesttrace-review/SKILL.md`, with
-`safe_extract.py` beside it. The path is a proposal for Morgan to confirm: an agent-neutral
-location, because Claude, Codex and Cursor are all used and `AGENTS.md` is the shared
-convention.
+`safe_extract.py` and `credential_report.py` beside it. The path is a proposal for Morgan to
+confirm: an agent-neutral location, because Claude, Codex and Cursor are all used and
+`AGENTS.md` is the shared convention.
 
 - **It is not part of the product.** The PyInstaller spec and the NSIS installer must not
   include `skills/`. The packaging tests assert it (see "Acceptance checks").
 - **It may reuse the portable core.** The skill runs under Linux. It may import the
-  portable core (the collection, redaction, URL, manifest, verifier, placeholder and
-  credential-detection modules, and `crypto` for fingerprints) from a repository checkout,
-  for example to recompute a fingerprint or to run the same credential patterns the
-  exporter documents. That reuse is optional for the skill and supported. The skill must
-  never import `ui`, `jobs`, `receivers`, `updater` or any Qt or Windows-only module, and
-  `safe_extract.py` stays standard-library only so it works without a checkout.
+  portable core (the collection, redaction, URL, manifest, verifier and placeholder modules, and
+  `crypto` for fingerprints) from a repository checkout, for example to recompute a fingerprint.
+  That reuse is optional for the skill and supported. The skill must never import `ui`, `jobs`,
+  `receivers`, `updater` or any Qt or Windows-only module, and both scripts stay
+  standard-library only so they work without a checkout.
 - **Install.** Kanna reads skills from `~/.agents/skills/`, so the install is a symlink or
   copy of `skills/tempesttrace-review/` to `~/.agents/skills/tempesttrace-review/`. To run
   it under Claude Code directly, the target is `~/.claude/skills/tempesttrace-review/`.
@@ -890,11 +879,11 @@ byte for byte and stay distinct.
 - **Platform split.** The application is Windows-only: the GUI, the NSIS installer, the
   updater, OBS and Dropbox discovery and OBS shape capture. The portable core
   (`collect`, `rules`, `placeholders`, `urls`, `redaction`, `logs`, `verify`, `package`,
-  `crypto` and the credential detection shared with the skill) is platform-independent
-  Python with no Qt import and no Windows-only import at module level; anything that needs
-  Windows (the registry, `%APPDATA%`), and `pefile`, is imported lazily or injected. The core is
-  tested on Linux CI as well as Windows CI, which keeps the tests cheap and lets the receiver
-  skill reuse it from a checkout. The development tools in `tools/` stay portable.
+  `crypto`) is platform-independent Python with no Qt import and no Windows-only import at
+  module level; anything that needs Windows (the registry, `%APPDATA%`), and `pefile`, is
+  imported lazily or injected. The core is tested on Linux CI as well as Windows CI, which keeps
+  the tests cheap and lets the receiver skill reuse it from a checkout. The development tools in
+  `tools/` stay portable.
 - Suggested modules, with collection, redaction, verification and crypto independent of
   Qt: `paths` (Windows OBS/Dropbox discovery, two roots), `collect` (allowlist, listed-only and
   excluded classes, size checks, read-only snapshot and consistency, plugin inventory),
@@ -1005,9 +994,8 @@ Fixtures are synthetic and modeled on the captured shapes; real data is never co
    channels"). Extend the existing release workflow tests to assert that the tag step
    depends on the Windows build and smoke test.
 4. **Output safety primitives:** private temporary staging, deletion on success, cancel and
-   failure, the startup sweep and lock, the sync-root refusal, the overlap check and
-   copy-flush-rename publication, tested with stand-in bytes. The live ciphertext-only check is
-   in slice 13.
+   failure, the startup sweep and lock, the overlap check and copy-flush-rename publication,
+   tested with stand-in bytes. The live ciphertext-only check is in slice 13.
 5. **Shared helpers: `placeholders.py`, `urls.py` and the name helpers of `rules.py`:** the
    one `strip_url` function (host, scheme and port kept; userinfo, path, query and fragment
    removed), the placeholder and N mapping, and the secret-name normalization and list.
@@ -1059,19 +1047,19 @@ Fixtures are synthetic and modeled on the captured shapes; real data is never co
     replacement of `backup.py`. The rule version is bumped. The remaining CodeQL alerts close
     here because the flagged code is gone. The Windows packaging job runs the encrypted smoke
     export.
-14. **Receiver review skill** (`skills/tempesttrace-review/SKILL.md` and `safe_extract.py`;
-    path to be confirmed by Morgan), added after the manifest (slice 9), the verifier
-    (slice 10) and the wired pipeline (slice 13) exist. Tests run `safe_extract.py` in CI
-    (standard library, `python3 -I`): it refuses an unsafe archive (a `..` member, a
-    symlink, a duplicate name, an oversized member), an unknown major `format_version` and
-    a ZIP with the wrong member set, all before extracting. A synthetic export produced by the
-    wired pipeline, with a planted credential, proves the skill: it decrypts with the `age` CLI,
-    extracts under the limits, refuses a destination inside a sync root, hands the agent files
-    marked as untrusted, and puts the credential report first, reporting the planted credential
-    by file, locator, pattern kind, masked prefix and length without printing the value. This
-    slice also extends the existing Windows packaging tests to assert that the built artifacts
-    contain nothing from `skills/`, and adds the contributor note about manifest and placeholder
-    changes to `AGENTS.md`; the skill-update rule starts here.
+14. **Receiver review skill** (`skills/tempesttrace-review/SKILL.md`, `safe_extract.py` and
+    `credential_report.py`; path to be confirmed by Morgan), added after the manifest (slice 9),
+    the verifier (slice 10) and the wired pipeline (slice 13) exist. Tests run `safe_extract.py`
+    in CI (standard library, `python3 -I`): it refuses an unsafe archive (a `..` member, a
+    symlink, a duplicate name, an oversized member), an unknown major `format_version` and a ZIP
+    with the wrong member set, all before extracting. A synthetic export produced by the wired
+    pipeline, with a planted credential, proves the skill: it decrypts with the `age` CLI,
+    extracts under the limits, hands the agent files marked as untrusted, and puts the
+    credential report first, reporting the planted credential by file, locator, pattern kind,
+    masked prefix and length without printing the value. This slice also extends the existing
+    Windows packaging tests to assert that the built artifacts contain nothing from `skills/`,
+    and adds the contributor note about manifest and placeholder changes to `AGENTS.md`; the
+    skill-update rule starts here.
 15. **Beta:** gated on slices 2 to 14 passing and on an end-to-end export from the
     reference install with maintainer-owned canary values planted in each known field,
     which must come out redacted. Before a beta is promoted to a full release, Morgan also runs,
@@ -1106,8 +1094,7 @@ redaction, verification and crypto stay independent of Qt.
 - Nothing but the finished ciphertext, or its `.incomplete` form, is ever written to the
   Dropbox folder, including on cancel and failure.
 - Staging holds only redacted bytes; the temporary directory is deleted on success,
-  cancel and failure, stale directories are swept at startup, and staging inside a sync
-  root is refused.
+  cancel and failure, and stale directories are swept at startup.
 - Synthetic stream keys, OAuth tokens, the websocket password and other secret-named
   values are absent from every decrypted file and from UI and application messages, and no
   secret value is recorded in the manifest or README, including from a JSON line in a log,
@@ -1152,11 +1139,10 @@ redaction, verification and crypto stay independent of Qt.
 - **Packaging boundary:** the built Windows executable and the NSIS installer contain
   nothing from `skills/`. The Windows packaging tests assert it (slice 14).
 - **Receiver skill** (slice 14): against a synthetic export it decrypts with the `age`
-  CLI, extracts safely with `safe_extract.py`, refuses unsafe archives, unknown major
-  versions and a destination inside a sync root, and treats the files as untrusted data.
-  A synthetic export with a planted credential is reported first, with file, locator,
-  pattern kind, masked prefix and length, and the value is never printed. The skill edits
-  and deletes nothing in the export.
+  CLI, extracts safely with `safe_extract.py`, refuses unsafe archives and unknown major
+  versions, and treats the files as untrusted data. A synthetic export with a planted credential
+  is reported first, with file, locator, pattern kind, masked prefix and length, and the value
+  is never printed. The skill edits and deletes nothing in the export.
 - Each testable behavior has a test written before its implementation; PR CI and all
   required platform smoke tests pass before a beta release is published. The sender beta
   is gated on synthetic fixtures and maintainer-owned canaries (slice 15).

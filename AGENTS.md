@@ -18,11 +18,12 @@ discovered bug.
 Windows is the supported application platform: the GUI, the NSIS installer, the updater,
 collecting from OBS and capturing shapes from OBS. Linux is a supported platform for the
 portable core (collection over a given directory tree, redaction, URL stripping,
-manifest, verifier, age encryption, safe extraction and credential detection), for the
-tests and for the receiver skill, which runs under Linux and may import the core from a
-checkout. Keep the core free of Qt and of Windows-only imports at module level, and keep
-`tools/` portable. Running the collector from Linux over synthetic fixtures or a mounted
-Windows drive is a test and analysis convenience, not a supported end-user path.
+manifest, verifier, age encryption and credential detection), for the tests and for the
+receiver skill, which runs under Linux and may import the core from a checkout. Safe
+extraction is `skills/tempesttrace-review/safe_extract.py`; it is not part of the
+importable core or the app. Keep the core free of Qt and of Windows-only imports at module
+level, and keep `tools/` portable. Running the collector from Linux over synthetic fixtures or
+a mounted Windows drive is a test and analysis convenience, not a supported end-user path.
 
 The repository still contains Linux packaging (`packaging/linux/`,
 `tests/test_linux_packaging.py`, the Linux packaging CI job), the non-Windows OBS path
@@ -52,11 +53,12 @@ secret is not exposed to Dependabot-triggered workflows.
 
 Redaction is best effort. It targets Rin's primary credentials (stream keys, OAuth
 tokens, the obs-websocket password and similar named secrets) and the obvious credential
-patterns, and it strips every URL to scheme, host and port. Encryption is what limits
-leakage in transit and in Dropbox. Do not add sender-side heuristics to chase every
-conceivable secret. Instead, the receiver skill reports every unredacted credential
-pattern it finds in an export, so the receiver can confirm it, have the sender rotate the
-credential and file a bug for a future release to redact it.
+patterns, which means exactly secret-named pairs plus stripping every URL to scheme, host
+and port. Encryption is what limits leakage in transit and in Dropbox. Do not add
+sender-side heuristics to chase every conceivable secret. Instead, the receiver skill
+reports every unredacted credential pattern it finds in an export, so the receiver can
+confirm it, have the sender rotate the credential and file a bug for a future release to
+redact it.
 
 ## Capture environment
 

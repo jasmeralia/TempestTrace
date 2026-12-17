@@ -76,8 +76,8 @@ Threat model:
   Rin's primary credentials (stream keys, OAuth access and refresh tokens, the
   obs-websocket password and similar named passwords or secrets) and the obvious
   credential patterns, which means exactly secret-named pairs plus stripping every URL to
-  scheme, host and port. It does not try to catch every secret anyone could configure in OBS.
-  Encryption protects the whole export, including anything redaction misses, in transit and at
+  scheme, host and port (a `file:` URL keeps its path). It does not try to catch every
+  secret anyone could configure in OBS. Encryption protects the whole export, including anything redaction misses, in transit and at
   rest in Dropbox.
 - **Goals:** no plaintext export, staging folder or partial ZIP ever touches the Dropbox
   folder. Unredacted file contents are held only in memory on the sender's PC; only
@@ -107,7 +107,9 @@ placeholder; blank the value; list the file without its contents; exclude it.
    TempestTrace's own configuration for OBS. A folder picker handles nonstandard OBS locations.
    Dropbox is looked up only to propose a default destination: `Jasmeralia and Rin/obs logs`
    beneath the selected Dropbox root when that folder already exists, and `obs logs` beneath the
-   Dropbox root otherwise. The destination may be any folder that passes the overlap check in
+   Dropbox root otherwise. If the destination does not exist yet, the app creates that one
+   folder at publication, after the export has passed the verifier, and creates nothing else.
+   The destination may be any folder that passes the overlap check in
    "Output safety and layout". If either path cannot be resolved or the destination is not
    writable, show a clear error and a folder picker; never silently choose a different
    destination. The destination preview remains visible before Run.
@@ -120,9 +122,11 @@ placeholder; blank the value; list the file without its contents; exclude it.
    URL rule, the log-pair rule and the cross-file literal scrub before it is stored, and is
    stored only inside the encrypted manifest and README.
 5. Run creates `TempestTrace-YYYY-MM-DD_HH-MM-SS.zip.age` (with a numeric collision
-   suffix) and shows progress by phase: scanning, copying, redacting, verifying,
-   packaging, encrypting, finishing. The worker thread keeps the interface responsive.
-   Cancel is supported between files; an incomplete run is visibly marked and never
+   suffix) and shows progress by phase, in pipeline order: scanning, redacting (every file
+   is read, redacted and scrubbed in memory), packaging, verifying (the finished ZIP),
+   encrypting, publishing. The worker thread keeps the interface responsive.
+   Cancel is supported between files. A cancelled run publishes nothing, is neither
+   `complete` nor `partial` (those are statuses of a published export) and is never
    reported as successful.
 6. The result screen shows the full file path, the receiver, counts of copied, listed
    and omitted files, redaction counts by kind, warnings, and whether the run was `complete` or
@@ -139,7 +143,7 @@ never values (`docs/shape-capture.md`, `tools/shape_capture.py` and
 `tools/shape_listing.py`). They were taken on 2026-12-15 and 2026-12-16 from the
 maintainer's own OBS 33.0.3 debugging install on Windows, which mirrors the sender's
 plugin setup. They are not the sender's files, and nobody on this project has access to
-the sender's accounts. The sender's own tree is first seen in the beta (slice 15), and the
+the sender's accounts. The sender's own tree is first seen in the sender beta (slice 15), and the
 review skill's credential report (see "Receiver-side handling") is how a miss there is
 found. Redaction is best effort by design: see "Workflow and threat model".
 
@@ -212,11 +216,11 @@ excluded, never copied "just in case".
 | `basic/profiles/*/` JSON and INI files | Collected. `basic.ini`, `service.json` and `obs-multi-rtmp.json` get explicit rules; `streamEncoder.json` and `recordEncoder.json` and any other JSON or INI file get the generic rules (the secret-name list and the URL rule), marked `rules: generic` in the manifest. |
 | `basic/scenes/*.json` | Collected, with the name list and the URL rule over the whole document. |
 | `global.ini`, `user.ini` | Collected, with explicit key rules plus the secret-name list on every key. |
-| `PluginVersion.ini`, `dist/<version>.txt`, `plugin_manager/modules.json` (config root and shared root, including `%ProgramData%\obs-studio\lovense-video-freedback\PluginVersion.ini`) | Collected. They carry plugin versions and update URLs, no secrets. |
+| `PluginVersion.ini`, `dist/<version>.txt`, `plugin_manager/modules.json` (config root and shared root, including `%ProgramData%\obs-studio\lovense-video-freedback\PluginVersion.ini`) | Collected. They carry plugin versions and update URLs, no secrets. The INI and JSON files get the generic rules; `dist/<version>.txt` gets the free-text rules (URL rule, log pairs, user-name scrub). |
 | `logs/*.txt` | All logs from the last 7 days, capped at 20 files and the size limits. The session that matters can sit between several restarts. |
 | `crashes/*.txt` | Collected. |
 | `plugin_config/obs-websocket/config.json` | Collected, with an explicit `server_password` rule. |
-| `plugin_config/obs-streamelements*` (the core `.ini` and the plugin manifest) | Collected as reviewed plugin files; the `.manifest` is copied as reviewed bytes, not parsed. No secrets (see Evidence). |
+| `plugin_config/obs-streamelements*` (the core `.ini` and the plugin manifest) | Collected as reviewed plugin files: the `.ini` gets the generic rules and the `.manifest` the free-text rules. No secrets (see Evidence). |
 
 **Unknown files, said once.** An unknown JSON or INI file under `basic/profiles/*/` is
 collected under the generic rules. Every other unknown file, including TXT, YAML and any
@@ -235,37 +239,32 @@ Listed in the manifest (`listed[]`) but not collected, each with a reason and si
 
 - **Vendor data:** `updates/`, `plugin_config/rtmp-services/`, `plugin_config/win-capture/`,
   `profiler_data/`, the Lovense web UI `dist/` (apart from its `<version>.txt` file, which
-  is collected), and the plugin folders under `%ProgramData%\obs-studio\plugins\`. Their
-  contents are listed by file count and total size, with a per-file SHA-256 only for the
-  hash allowlist below. A plugin folder is promoted to collected only after a capture shows
-  a diagnostic configuration file in it.
-- **Executables, DLLs, installers and archives:** size, SHA-256 if on the hash allowlist, and,
-  for Windows PE files, the version resource fields (`FileVersion`, `ProductVersion`,
-  `ProductName`, `CompanyName`, `OriginalFilename`), read by parsing the file without loading or
-  running it. See "Plugin inventory" below.
-- **Public certificates:** presence, size, modification time and SHA-256.
-- **Private keys and PEM `PRIVATE KEY` blocks:** presence, size and modification time,
-  never contents and never a hash.
-- **SQLite databases (outside `obs-browser`):** table and column names only. A database
-  is opened only with `mode=ro&immutable=1`, so no journal or `-wal` file is ever created
-  beside the original and no copy is made. No hash.
+  is collected), and the plugin folders under `%ProgramData%\obs-studio\plugins\`. Each
+  folder is one `listed[]` entry with its file count and total size. Per-file hashes and
+  version fields of plugin files are recorded only in `plugins[]` (see "Plugin inventory"
+  below). A plugin folder is promoted to collected only after a capture shows a diagnostic
+  configuration file in it.
+- **Executables, DLLs, installers and archives** (outside those folders): reason `binary`
+  and size.
+- **Keys, certificates and databases,** recognized by extension alone (`.key`, `.pem`,
+  `.pfx`, `.p12`, `.crt`, `.cer` as `key_or_certificate`; `.db`, `.sqlite` as `database`):
+  size only. They are never opened and never hashed.
 - **Unreviewed files** (see the table): reason and size, no hash. A file that fails to parse
   goes in `omitted[]` instead.
 
-**Hash allowlist.** A source SHA-256 is recorded only for public binary or payload files
-with one of these extensions: `.dll`, `.exe`, `.qm`, `.png`, `.ico`, `.ttf`,
-`.woff`, `.js`, `.css`, `.html`, and for public certificates. Config-like files (`.json`,
-`.ini`, `.txt`, `.xml`, `.yaml`, `.cfg`, `.conf`, `.db`) get a size only. A file that was
-redacted, omitted, excluded as a backup, a private key or a database is never hashed from
-its source bytes. For collected files the recorded checksum is the SHA-256 of the bytes
-that entered the ZIP (see "Output safety and layout").
+**Hash allowlist.** A SHA-256 of a file's source bytes is recorded only in `plugins[]`, and
+only for public binary or payload files with one of these extensions: `.dll`, `.exe`,
+`.qm`, `.png`, `.ico`, `.ttf`, `.woff`, `.js`, `.css`, `.html`. Listed config-like files
+(`.json`, `.ini`, `.txt`, `.xml`, `.yaml`, `.cfg`, `.conf`) get a size and no source hash. A
+file that was redacted, omitted, excluded as a backup, a key, a certificate or a database
+never gets a source hash. Collected files are different: `files[]` records the SHA-256 of
+the redacted bytes that entered the ZIP, not of the source.
 
 Excluded entirely, never opened:
 
 - **Embedded-browser profile storage** (`plugin_config/obs-browser`: cookies, Local
   Storage, IndexedDB, leveldb, SQLite databases, caches). This is the most likely place
-  for session tokens and has no diagnostic value for OBS. Nothing under it is opened,
-  not even to read a database schema.
+  for session tokens and has no diagnostic value for OBS. Nothing under it is opened.
 - **Other vendors' application data.** `%APPDATA%\Lovense`, `%LOCALAPPDATA%\Lovense`
   (Stream Master and its Chromium profile) and `%ProgramData%\Lovense` hold that
   application's account data, saved logins and cookies. They are never inside the
@@ -277,7 +276,9 @@ Excluded entirely, never opened:
 
 The receiver may need to install the exact plugin versions the sender runs, so the
 manifest carries a `plugins[]` inventory: for each plugin file its folder, relative path,
-the PE version fields above, size, modification time and (on the hash allowlist) SHA-256.
+the Windows PE version resource fields (`FileVersion`, `ProductVersion`, `ProductName`,
+`CompanyName`, `OriginalFilename`, read by parsing the file without loading or running it),
+size, modification time and (on the hash allowlist) SHA-256.
 The version fields say what to install, and the hash confirms a receiver's binary is
 byte-identical. Neither contains a secret.
 
@@ -337,11 +338,13 @@ slips through (see "Receiver-side handling").
 
 Rules work on parsed structure: JSON trees, INI section and key pairs, and whole URL
 values. In JSON and INI files every rule, including the cross-file scrub, works on parsed
-string leaves, never on raw file text. Free-text scanning is limited to logs, crash
-reports and the sender's note, and there it finds only URLs and secret-named pairs.
-Unredacted contents exist only in memory; the redactor produces output bytes, and only
-those are staged (see "Output safety and layout"). Preserve every non-secret value, key
-order where practical, scene and source object, and diagnostic setting. Never apply broad
+string leaves, never on raw file text. Free text means logs, crash reports, the sender's
+note and the two reviewed text files (`dist/<version>.txt` and the StreamElements
+`.manifest`); there scanning finds only URLs and secret-named pairs, and the user-name
+scrub applies. Every rule, including the cross-file scrub, finishes in memory before
+anything is written to disk (see "Output safety and layout"). Preserve every non-secret
+value, the original key order (as read, never sorted), scene and source object, and
+diagnostic setting. Never apply broad
 string replacements to scene or profile files. Maintain a versioned rule list and fixtures
 based on synthetic OBS data modeled on the captured shapes; never commit real
 configuration, log samples or capture reports.
@@ -359,8 +362,13 @@ pass order).
 **INI files** are rewritten by a line-based rewriter that replaces a value in place and
 preserves the BOM, line endings, comments, key case, ordering and every other byte. It does
 not use `configparser`, which lowercases keys, rejects duplicates and drops formatting.
-**JSON files** are parsed, redacted on string and number leaves, and serialized with stable
-key order.
+**JSON files** are parsed, redacted on string and number leaves, and serialized in their
+original key order.
+
+**Text decoding.** JSON and INI files are decoded as UTF-8 with an optional BOM, which is
+written back if it was present; a file that does not decode is omitted as `parse_failed`.
+Free text is decoded as UTF-8 with `surrogateescape`, so an invalid byte passes through
+unchanged and never makes a log `parse_failed`.
 
 ### Known OBS fields
 
@@ -374,6 +382,10 @@ key order.
   `WebsocketAPI.AuthSecret`, `WebsocketAPI.AuthSalt` and the legacy `[obs-multi-rtmp] json`
   value are redacted when they hold a string or number. `AdvOut.FFURL` is a URL. Empty
   values stay empty and get no placeholder.
+- `global.ini` and `user.ini`: `[BasicWindow] ExtraBrowserDocks` holds a JSON array of
+  browser docks inside one INI string. It is parsed and walked with the JSON rules (so each
+  dock's `url` goes through the URL rule) and written back as one line in the same value. If
+  it does not parse, the whole value is replaced by one placeholder of kind `secret`.
 - The secret-name list below also runs on every INI key and on every object key in every
   collected JSON file. Scene collections are walked as a whole document, including source
   and filter `settings`, the top-level `modules` object and audio devices.
@@ -393,9 +405,9 @@ name. Only the key name is matched (for INI, the key, not the section).
 - A match redacts strings and numbers, preserves booleans, `null` and empty strings, and
   replaces an object or array wholesale with one placeholder (manifest type `object` or
   `array`).
-- **Hotkeys are not secrets.** A `key` value under a `hotkeys` object that matches
-  `OBS_KEY_[A-Z0-9_]+` is kept, and INI `Hotkeys` values are kept. Every other `key` is a
-  secret name.
+- **Hotkeys are not secrets.** A `key` value matching `^OBS_KEY_[A-Z0-9_]+$` is kept
+  wherever it appears, and INI `Hotkeys` values are kept. Every other `key` is a secret
+  name.
 
 ### Lovense and other vendor plugins
 
@@ -408,13 +420,17 @@ toolset and plugin versions come from `PluginVersion.ini` and the OBS log.
 
 One function, `strip_url`, handles every URL. It applies to every JSON or INI string value that,
 trimmed, is a URL as a whole (such as a browser source's `url`, an RTMP or SRT `server` or
-`AdvOut.FFURL`) and to every URL substring found in logs, crash reports and the sender's note (a
-`scheme://` followed by non-whitespace characters).
+`AdvOut.FFURL`) and to every URL substring found in free text (a `scheme://` followed by
+characters up to the next whitespace or quote, so a URL inside a JSON log line ends at its
+closing quote).
 
-- **Userinfo, first:** if an `@` follows the scheme and precedes the host, the
-  `username:password` part (and the `@`) is stripped before anything else, so this also holds
-  for URLs that otherwise fail to parse and for `file:` URLs. It is a removed value: it gets its
-  own N and `redactions[]` entry, and the cross-file scrub searches for it.
+- **Userinfo, first:** if an `@` follows `scheme://` and precedes the host, the
+  `username:password` part is replaced in place by its own placeholder of kind `url`, and the
+  `@` is kept: `https://user:pw@host/path` becomes
+  `https://<REDACTED:1 kind=url len=7>@host/<REDACTED:2 kind=url len=4>`. This happens before
+  anything else, so it also holds for URLs that otherwise fail to parse and for `file:` URLs.
+  Its `len` counts the characters replaced, as written. It is a removed value: it gets its own N
+  and `redactions[]` entry, and the cross-file scrub searches for it.
 - **Kept:** the scheme, the hostname and an explicit port, which is diagnostic and not
   secret.
 - **Removed:** path, query and fragment, as one unit replaced by one placeholder of kind `url`,
@@ -423,23 +439,24 @@ trimmed, is a URL as a whole (such as a browser source's `url`, an RTMP or SRT `
   `https://blerp.com/<REDACTED:3 kind=url len=19>` and `https://mfcalerts.com/api/SOMEKEY`
   becomes `https://mfcalerts.com/<REDACTED:4 kind=url len=11>`.
 - A URL with nothing after the host (no path other than `/`, query or fragment) is left as it
-  is.
+  is, apart from the userinfo.
 - For `rtmp`, `rtmps` and `srt` URLs the ingest host stays visible and the application and
   stream key are removed with the rest of the path.
-- `file:` URLs keep their path (the user-name scrub applies) but lose query and fragment.
+- `file:` URLs are the one exception: they keep their path (the user-name scrub applies) but
+  lose userinfo, query and fragment.
 - There are no per-host rules, no query allowlist and no path-segment logic. A URL that
-  cannot be parsed has everything after the first `/`, `?` or `#` following the scheme
-  removed; if no valid host can be identified, everything after the scheme is replaced with the
-  placeholder. Matching runs in linear time on hostile input.
+  cannot be parsed has everything after the first `/`, `?` or `#` following `scheme://`
+  removed; if no valid host can be identified, everything after `scheme://` is replaced with
+  the placeholder. Matching runs in linear time on hostile input.
 
 ### Log pairs
 
-In logs, crash reports and the note, `name=value` and `name: value` pairs whose normalized name
-is on the secret-name list are redacted whatever the value looks like. The name may be quoted,
-and whitespace may surround the `=` or `:`. A quoted value runs to its matching unescaped quote
-(to the end of the line if unterminated). An unquoted value runs to the next whitespace, quote,
-`&` or `;`, or to the end of the line for `authorization` and `cookie`. This and the URL rule
-are the only credential scanning of free text.
+In free text, `name=value` and `name: value` pairs whose normalized name is on the secret-name
+list are redacted whatever the value looks like. The name may be quoted, and whitespace may
+surround the `=` or `:`. A quoted value runs to its matching unescaped quote (to the end of the
+line if unterminated). An unquoted value runs to the end of the line, so spaces, `&` and `;`
+inside a password never leave part of it behind. This and the URL rule are the only credential
+scanning of free text.
 
 ### Other scrubs
 
@@ -449,13 +466,22 @@ are the only credential scanning of free text.
   has a test.
 - **Cross-file literal scrub:** every exact value removed by the rules above, of at least
   eight characters (for a URL, the whole removed tail), is also replaced wherever else it
-  appears, in any collected file, the manifest and the README, in its raw, percent-encoded
-  and JSON-escaped forms, and not inside a longer run of letters or digits. A shorter
-  removed value is redacted where it was found only; its manifest entry is marked `scrub:
-  field-only`. No derived candidates, no fuzzy matching.
-- **Pass order:** the field, secret-name, URL and log-pair rules run over every input and the
-  note first; then the cross-file scrub runs over every staged output, re-parsing JSON and INI
-  leaves; then the manifest and README are built and scrubbed; then the verifier runs.
+  appears in the search area, in its raw, percent-encoded and JSON-escaped forms, and not
+  inside a longer run of letters or digits. A shorter removed value is redacted where it was
+  found only; its manifest entry is marked `scrub: field-only`. No derived candidates, no
+  fuzzy matching.
+- **Search area,** shared by the scrub and the verifier: JSON and INI string values (not keys
+  or section names), free text, and in the manifest and README only the strings that come
+  from inputs (sanitized paths, locators, inventory names and versions, the sender's note).
+  Text inside a `<REDACTED:...>` placeholder, the fixed wording of the README, and the
+  manifest's keys and enum values (statuses, kinds, reasons, rule ids) are never searched,
+  so a removed value such as `password` or `settings` cannot collide with them.
+- **Pass order:** everything up to packaging happens in memory. The field, secret-name, URL
+  and log-pair rules run over every input and the note first; then the cross-file scrub
+  runs over every file output, re-parsing JSON and INI leaves; then the manifest and README
+  are built and the scrub runs over their input-derived strings. Only then is anything
+  written to disk: the outputs are packaged into the ZIP, the verifier checks the ZIP, and
+  the ZIP is encrypted and published (see "Output safety and layout").
 - **Kept on purpose:** scene and source names, file paths, device IDs (diagnostic data:
   same-model cameras differ only by instance or serial), emails, and account identifiers such as
   Lovense account IDs, Twitch and YouTube channel names and Twitch UUIDs, and OBS's
@@ -493,10 +519,11 @@ credential.
   - A numeric secret becomes a text placeholder, and the manifest records that it was a
     number.
   - `len` is the number of characters of the original string after JSON and percent
-    decoding (for a URL tail, see "URLs"), the number of digits for a number, or the number of
-    members or elements for an object or array.
+    decoding (for a URL tail or userinfo, see "URLs"), the number of digits for a number,
+    or the number of members or elements for an object or array.
 - **Kinds:** `stream_key`, `oauth_token`, `password`, `secret` (any other secret-name
-  match) and `url` (the removed tail of a URL). There is no email kind. If one value is
+  match, and an unparseable `ExtraBrowserDocks` value) and `url` (the removed tail or
+  userinfo of a URL). There is no email kind. If one value is
   redacted under two kinds, the known-field rule's kind wins and each occurrence records
   its own rule id.
 - **`manifest.json`:**
@@ -507,13 +534,13 @@ credential.
   - `status`: `complete` or `partial` (see "Failure policy").
   - `files[]`: **collected files only.** For each: sanitized source path; member path, under
     `config/` or `shared/` by collection root; size; SHA-256 of the bytes that entered the ZIP;
-    rules that applied (`structural:<rule id>` or `generic`) with counts; read consistency and
+    rules that applied (rule ids, plus `generic` for a file under the generic rules) with
+    counts; read consistency and
     warning state. The ZIP's member set is exactly `README.txt`, `manifest.json` and these
     member paths, with no directory entries.
   - `listed[]`: expected exclusions that were not collected: reason, sanitized path and
-    size, plus what "Collection contract" records for the class: file count and total size for a
-    vendor folder, modification time for a certificate or private key, table and column names
-    for a database, and a SHA-256 only where allowed. Backups have no size or hash.
+    size (file count and total size for a vendor folder). No `listed[]` entry carries a hash;
+    per-file hashes are only in `plugins[]`. Backups have no size.
     `plugin_config/obs-browser` is one entry.
   - `omitted[]`: files that should have been collected but were not: reason and sanitized
     path or synthetic id, with no size. Reason codes in `listed[]` and `omitted[]` are a closed
@@ -524,7 +551,7 @@ credential.
     field-only` where it applies. No value or hash is ever recorded.
   - `inventory`: the OBS version, a `plugins[]` list (see "Plugin inventory"), and scenes
     with their sources (type id and name).
-  - `receiver`: the receiver's label and key fingerprint.
+  - `receiver`: the receiver's label and key fingerprint (set from slice 13 on).
   - `problem`: the sender's optional description, after the URL rule, the log-pair rule and the
     scrub.
 - **`README.txt` is a guide for the agent:** what was collected and excluded and why; what
@@ -537,25 +564,36 @@ credential.
 
 ## Verifier
 
-The verifier is its own small module and imports nothing from the redaction code. It keeps
-its own short list of the known-field paths, maintained by hand; a test (which may import
-both) asserts the two lists agree. It checks three things:
+The verifier is its own small module and imports nothing from the redaction code (`rules`,
+`urls`, `redaction`, `logs`). It runs on the finished ZIP, after packaging and before
+encryption. It keeps its own short list of the secret paths, maintained by hand; a test
+(which may import both) asserts the list matches the redactor's known secret fields. The
+secret paths are `settings.key`, `settings.password` and `settings.bearer_token` in
+`service.json`; `targets[].service-param.key` in `obs-multi-rtmp.json`; `server_password` in
+obs-websocket `config.json`; the INI pairs `Twitch.Token`, `Twitch.RefreshToken`,
+`YouTube.Token`, `YouTube.RefreshToken`, `WebsocketAPI.AuthSecret` and
+`WebsocketAPI.AuthSalt`; and the legacy `[obs-multi-rtmp] json` value. It checks three
+things:
 
-- every known field reads as a well-formed placeholder or as an allowed empty string,
+- every secret path reads as a well-formed placeholder or as an allowed empty string,
   boolean or `null`. A placeholder is required only where a string or number was actually
-  present, so empty `WebsocketAPI.AuthSecret` and `AuthSalt` values do not fail the run;
-- no removed value remains in any surviving output (files, manifest, README), in raw,
+  present, so empty `WebsocketAPI.AuthSecret` and `AuthSalt` values do not fail the run. The
+  URL fields (`settings.server`, each target's server, `AdvOut.FFURL`) are not on this list;
+  they must instead have the form `strip_url` produces: scheme, host and optional port,
+  optionally followed by `/` and a `url` placeholder, with any userinfo a `url` placeholder
+  before the `@`;
+- no removed value remains in the search area (see "Other scrubs"), in raw,
   percent-encoded or JSON-escaped form, under the scrub's match rules (the same length minimum,
   not inside a longer run of letters or digits, and `field-only` values checked only at their
   own locators), and every placeholder N appears in the manifest;
-- **the final archive matches the verified set exactly.** Before encryption the ZIP is
-  re-read, and its member names and bytes must equal the verified set; an extra, missing or
-  altered member fails the check. The ZIP must also pass the receiver's name, count and size
-  limits (see "Receiver-side handling").
+- **the final archive matches the verified set exactly.** The ZIP is re-read, and its member
+  names and bytes must equal the in-memory outputs; an extra, missing or altered member fails
+  the check. The ZIP must also pass the receiver's name, count and size limits, including the
+  1 GiB cap on the ZIP itself (see "Receiver-side handling").
 
 The verifier has no heuristic scan of its own. If any check fails, the export is blocked;
 there is no partial rescue and no re-scrub cycle. Tests inject failures: the redactor skips
-a known field, produces a ledger missing a placeholder present in the output, or packages an
+a secret path, produces a ledger missing a placeholder present in the output, or packages an
 extra member.
 
 ### Failure policy
@@ -565,18 +603,21 @@ same status and the same reasons (a test asserts they agree):
 
 | Outcome | Reason | Effect |
 | --- | --- | --- |
-| Expected exclusion | `backup_excluded`, `vendor_excluded`, `browser_profile_excluded`, `unreviewed`, `binary`, `public_certificate`, `private_key`, `database`, `log_window` | In `listed[]`. The run stays `complete`. |
+| Expected exclusion | `backup_excluded`, `vendor_excluded`, `browser_profile_excluded`, `unreviewed`, `binary`, `key_or_certificate`, `database`, `log_window` | In `listed[]`. The run stays `complete`. |
 | Omitted file | `parse_failed`, `redaction_failed`, `size_cap`, `total_cap`, `inconsistent`, `unreadable`, `unsafe_name` | Never written to the output, in `omitted[]`; the run is `partial`. |
 | Blocked export | a verifier failure; a systemic error in the manifest, README, packaging or encryption; or an export with neither a scene collection nor a log | Nothing is written to Dropbox. |
 
 - An error on one file never falls back to a raw copy; that file is omitted as
   `parse_failed` or `redaction_failed` and the run is `partial`. Only a systemic error
   blocks.
-- An omitted file whose path contains a removed value is listed under a synthetic id (see
-  "Sanitized names"), so the manifest never reintroduces it.
+- `unsafe_name` means a file whose path contains a removed value, or whose member name the
+  receiver's safe extraction would refuse (see "Receiver-side handling"). A file whose path
+  contains a removed value is listed under a synthetic id (see "Sanitized names"), so the
+  manifest never reintroduces it.
 - Error and warning text, everywhere including application logs, is a fixed code plus a
   sanitized path, never an exception message or a snippet of a file.
 - The minimum useful export is at least one scene collection or at least one log.
+- A cancelled run is none of these and has no status: nothing is published.
 
 ## Encryption: age via pyrage
 
@@ -673,28 +714,38 @@ adds it.
 
 ## Output safety and layout
 
-- **Memory first.** File contents are read and redacted in memory. Unredacted bytes are
-  never written to disk; only redacted output bytes, the manifest and the README are
-  staged.
-- **Private staging.** Staging, the ZIP and the encryption all happen in a private
-  operating-system temporary directory (the per-user temporary directory on Windows; owner-only
-  permissions wherever the platform supports them, which the portable tests check).
+- **Memory first.** Every file is read, redacted and cross-file scrubbed in memory, and the
+  manifest and README are built and scrubbed there too, before anything is written to disk.
+  Only then are the outputs written, straight into the ZIP in private staging. Unredacted
+  bytes are never written to disk. The pipeline order is: read, redact and scrub in memory;
+  package; verify the ZIP; encrypt; publish.
+- **Private staging.** The ZIP and the encryption happen in a private staging directory
+  created per run with a unique name, the way `mktemp -d` does it: Python's
+  `tempfile.mkdtemp` in the per-user temporary directory, with owner-only permissions
+  wherever the platform supports them (the portable tests check them). It is never a fixed
+  path. A marker file inside it identifies it to the startup sweep, which removes what a
+  crash leaves behind.
 - **Publication.** Only the finished ciphertext is copied into the destination, as
   `TempestTrace-<timestamp>.zip.age.incomplete`, created exclusively (never opened over an
   existing file; a numeric suffix is added if either the final or the `.incomplete` name is
   taken). It is flushed to disk and then renamed to `.zip.age` with a rename that fails
   rather than replaces an existing file.
 - **Nothing else is ever written to the Dropbox folder.** No staging folder, plaintext ZIP
-  or report goes there. Neither staging nor the destination may overlap either collection root
-  (the OBS configuration tree and `%ProgramData%\obs-studio`), in either direction, after
-  resolving links and junctions.
-- **Cleanup.** The temporary directory is deleted after the ciphertext is flushed and
+  or report goes there; the only other change is creating the destination folder itself if
+  it does not exist yet (see "User flow"). Neither staging nor the destination may overlap
+  either collection root (the OBS configuration tree and `%ProgramData%\obs-studio`), in
+  either direction, after resolving links and junctions.
+- **Cleanup.** The staging directory is deleted after the ciphertext is flushed and
   renamed (success), and on cancel and on failure. An `.incomplete` file is removed on
-  cancel or failure. A single-instance lock stops a second copy. At startup the app deletes, if
-  more than an hour old, staging folders that carry its marker file (never following reparse
-  points) and, in the destination, only `TempestTrace-*.zip.age.incomplete` files. A crash can
-  leave redacted staging files in temporary storage until the next startup; it cannot leave
-  unredacted contents, because none were written.
+  cancel or failure.
+- **One run at a time.** Simultaneous runs are not supported. A single-instance lock stops a
+  second copy of the app; there is no other concurrency handling.
+- **Startup sweep.** At startup the app deletes leftovers from a crash, and only those more
+  than an hour old (by modification time). The one-hour age applies to both kinds:
+  staging directories in the temporary directory that carry its marker file (never following
+  reparse points), and `TempestTrace-*.zip.age.incomplete` files in the destination. Nothing
+  else is touched. A crash can leave a redacted ZIP or its ciphertext in temporary storage
+  until the next startup; it cannot leave unredacted contents, because none were written.
 
 This replaces the earlier flow in which a sanitized staging folder, the manifest, the
 README and an incomplete ZIP were written inside the destination folder before the final
@@ -852,18 +903,21 @@ byte for byte and stay distinct.
   the reservation as an output of the workflow run, then builds the Windows executable
   inside its NSIS installer for that commit and smoke-tests it. Only after the build and
   smoke test pass does CI create the tag and publish the beta from the verified
-  artifacts, so a failed build never leaves a tag behind. Serialize release builds, and compute the reservation inside that serialized
-  group. Retry an actual build failure with GitHub's **Re-run failed jobs**; it reuses the
-  run's reserved version and any artifacts already built. If the reserved tag now exists,
-  because a later merge reused the version of an abandoned run, the rerun fails instead of
-  publishing. A rerun after success must not rebuild the installer or consume a version. The
-  next master merge gets the next patch version.
+  artifacts, so a failed build never leaves a tag behind. Serialize release builds, and
+  compute the reservation inside that serialized group.
+- **Retries** use GitHub's **Re-run failed jobs** and cover two cases. A failed Windows build
+  (no tag yet) is rebuilt: the rerun reuses the run's reserved version and rebuilds the
+  installer. If publication stopped after the tag was created, the rerun resumes publication
+  with the same verified artifacts and never rebuilds, provided the tag points to the same
+  commit. If the reserved tag exists at a different commit, because a later merge reused the
+  version of an abandoned run, the rerun fails instead of publishing. A rerun after success
+  must not rebuild the installer or consume a version. The next master merge gets the next
+  patch version.
 - After every successful master build, publish a beta prerelease once the Windows job
   passes and the complete asset/checksum validation succeeds. PR updates run lint and
   synthetic tests (on Windows and on Linux, see below); the installer build runs only after
-  a master merge. Retry only an actual Windows build failure. Existing
-  release assets are immutable to CI: retry publication by verifying same-name assets
-  and adding only missing files. Changing a release from prerelease to stable does not
+  a master merge. Existing release assets are immutable to CI: resuming publication verifies
+  same-name assets and adds only missing files. Changing a release from prerelease to stable does not
   control this behavior. CI never changes release status or replaces existing assets.
   Morgan promotes a beta to a full release manually, without changing its tag or assets, only
   after the collection-and-analysis rounds on that beta (slice 15).
@@ -879,7 +933,7 @@ byte for byte and stay distinct.
 - **Platform split.** The application is Windows-only: the GUI, the NSIS installer, the
   updater, OBS and Dropbox discovery and OBS shape capture. The portable core
   (`collect`, `rules`, `placeholders`, `urls`, `redaction`, `logs`, `verify`, `package`,
-  `crypto`) is platform-independent Python with no Qt import and no Windows-only import at
+  `crypto`, `output`) is platform-independent Python with no Qt import and no Windows-only import at
   module level; anything that needs Windows (the registry, `%APPDATA%`), and `pefile`, is
   imported lazily or injected. The core is tested on Linux CI as well as Windows CI, which keeps
   the tests cheap and lets the receiver skill reuse it from a checkout. The development tools in
@@ -891,10 +945,11 @@ byte for byte and stay distinct.
   manifest entries), `urls` (the one `strip_url` function), `redaction` (JSON and line-based INI
   walkers, the pass order and the cross-file scrub), `logs` (log URL rule, secret-named pairs
   and user-name scrub), `verify` (the three checks above; imports nothing from `redaction`),
-  `package` (compress the verified tree into the ZIP), `crypto` (`age1...` key validation,
-  fingerprints, encryption), `receivers` (per-user receiver list), `ui` (one-window flow) and
-  `jobs` (Qt worker and cancellation). There is no key generation, decryption, extraction or
-  command-line receiver code in the executable. `shape_capture` and `shape_listing` are
+  `package` (write the in-memory outputs into the ZIP), `crypto` (`age1...` key validation,
+  fingerprints, encryption), `output` (private staging, the startup sweep, the
+  single-instance lock, the overlap check and publication), `receivers` (per-user receiver
+  list), `ui` (one-window flow) and `jobs` (Qt worker and cancellation). There is no key
+  generation, decryption, extraction or command-line receiver code in the executable. `shape_capture` and `shape_listing` are
   development tools that stay value-free and are not part of a sender's run.
 - Encrypt with `pyrage`, pinned to an exact version with its hash. It has no runtime
   dependencies and ships a Windows wheel for the shipped build (and Linux wheels for CI), so
@@ -937,17 +992,18 @@ update-channel selection, manifest generation, and refusal of unsafe output. Use
 temporary directory integration tests to prove the OBS source tree is byte-for-byte
 unchanged, incomplete runs are not presented as complete, and a failed update
 preserves the installed version. Test the Windows path adapter through injected paths and
-run a real Windows smoke test before a release. The portable core's tests run on both
-Linux and Windows CI. Add a regression test before fixing any bug found during
+run a real Windows smoke test before a release. The whole test suite runs on both Linux
+and Windows CI. Add a regression test before fixing any bug found during
 implementation.
 
-PR CI must run lint and the complete synthetic test suite, on Windows and on Linux (the
-Linux job covers the portable core only). The Windows packaging job must run its smoke
+PR CI must run lint and the complete synthetic test suite on both Windows and Linux (Qt
+offscreen on Linux, as today). The Windows packaging job must run its smoke
 test before publication. Manual release testing still covers
 the active-stream case and nontechnical GUI flow, which fixture tests cannot prove.
 `make test` must emit `coverage.xml` with pytest-cov and `junit.xml` with pytest;
-CI uploads both to Codecov using GitHub OIDC for trusted runs and tokenless uploads
-for public fork PRs, then stores the reports as an Actions artifact. Codecov enforces
+the Linux and Windows test jobs each upload both to Codecov, flagged by OS so Codecov
+merges them, using GitHub OIDC for trusted runs and tokenless uploads for public fork
+PRs, then store the reports as an Actions artifact. Codecov enforces
 80% project and patch targets; master requires both
 Codecov checks alongside `Lint & Test`. Synthetic release-script tests establish
 the initial baseline, and collector tests must maintain those targets.
@@ -981,21 +1037,26 @@ Fixtures are synthetic and modeled on the captured shapes; real data is never co
    `paths.py` and their tests; and the sysfs USB inventory in `shape_capture`. Keep
    everything the portable core needs (collection over a given tree, redaction, manifest,
    verifier, crypto, the dev tools in `tools/`), keep the lint-and-test job running on Linux
-   and add a Windows job, `Test (Windows)`, to the required checks. It runs the full test suite
-   (which runs only on Linux today), since the Windows path adapter, the PyQt window and the
-   updater are tested there. Add a test that the portable modules that exist import with no Qt
-   and no Windows-only module; later slices extend its list. Update `README.md` to say what the
-   app actually does by then: a Windows application only, the portable core usable from Linux
-   for tests and the receiver skill. Update `docs/shape-capture.md` and remove the transitional
-   Linux text in `AGENTS.md`.
+   with the full test suite, and add a Windows job, `Test (Windows)`, to the required checks,
+   also running the full test suite (which runs only on Linux today), since the Windows path
+   adapter, the PyQt window and the updater are tested there. Both jobs upload `coverage.xml`
+   and `junit.xml` to Codecov, flagged by OS. Add a test that the portable modules that exist
+   import with no Qt and no Windows-only module; later slices extend its list. Update
+   `README.md` to say what the app actually does by then: a Windows application only, the
+   portable core usable from Linux for tests and the receiver skill. Update
+   `docs/shape-capture.md`, remove the transitional Linux text in `AGENTS.md`, and add
+   `Test (Windows)` to the required checks listed there.
 3. **Release ordering:** reserve the next version without creating a tag, build and
    smoke-test the Windows executable inside its NSIS installer for that commit, then create
    the tag and publish the beta from the verified artifacts (see "Updates and release
    channels"). Extend the existing release workflow tests to assert that the tag step
    depends on the Windows build and smoke test.
-4. **Output safety primitives:** private temporary staging, deletion on success, cancel and
-   failure, the startup sweep and lock, the overlap check and copy-flush-rename publication,
-   tested with stand-in bytes. The live ciphertext-only check is in slice 13.
+4. **Output safety primitives, in `output.py`:** the per-run private staging directory
+   (`tempfile.mkdtemp`, owner-only, with its marker file), deletion on success, cancel and
+   failure, the startup sweep and the single-instance lock, the overlap check, creation of a
+   missing destination folder, and copy-flush-rename publication, tested with stand-in
+   bytes. `output` joins the portable-module import test. The live ciphertext-only check is
+   in slice 13.
 5. **Shared helpers: `placeholders.py`, `urls.py` and the name helpers of `rules.py`:** the
    one `strip_url` function (host, scheme and port kept; userinfo, path, query and fragment
    removed), the placeholder and N mapping, and the secret-name normalization and list.
@@ -1005,45 +1066,52 @@ Fixtures are synthetic and modeled on the captured shapes; real data is never co
    `authorization`).
 6. **`rules.py` (the rest) and `redaction.py`:** service, multi-RTMP, obs-websocket and the
    `basic.ini` OAuth and websocket keys, the INI line-based rewriter, the hotkey exemption,
-   the whole-document scene walk, objects and arrays under a secret name and the user-name scrub
-   forms. The old `redaction.py` is renamed `redaction_v1.py` here so `backup.py` keeps working
-   until slice 13. Includes the task 101 scene-settings fixture; its log lines wait for slice 8.
+   the whole-document scene walk, `ExtraBrowserDocks` (parsed, and unparseable), objects and
+   arrays under a secret name, text decoding and the user-name scrub forms. The old
+   `redaction.py` is renamed `redaction_v1.py` here so `backup.py` keeps working until
+   slice 13. Includes the task 101 scene-settings fixture; its log lines wait for slice 8.
 7. **`collect.py`:** the two roots and their path adapters, the allowlist above, the
    7-day log window, crash reports, version files, the per-file and total caps, backup
-   exclusion, unreviewed and unparseable listing, the SQLite and `obs-browser` rules, the
-   exclusion of other vendors' application data, the hash allowlist, and the plugin inventory with
+   exclusion, unreviewed and unparseable listing, the classification of keys, certificates and
+   databases by extension, the `obs-browser` exclusion, the exclusion of other vendors'
+   application data, the hash allowlist, and the plugin inventory with
    its budget. **The `pefile` dependency needs Morgan's approval before this slice adds
    it;** without it the inventory records size and hash only. The collector takes the two
    roots as arguments, so its tests run on Linux over synthetic trees.
 8. **`logs.py`:** first, a value-free log-line shape capture tool and a capture with it. Then
-   the URL rule in logs, crash reports and the note, log pairs and the user-name scrub from
-   slice 6; and, in `redaction.py`, the pass order and cross-file scrub. Adds the task 101 DShow
-   log-line assertions and fixtures for a JSON line in a log, `name = value` and a quoted
-   password with spaces.
+   the URL rule in free text, log pairs and the user-name scrub from slice 6; and, in
+   `redaction.py`, the in-memory pass order and the cross-file scrub over the file outputs
+   (this slice stops at file outputs; the manifest and README come in slice 9). Adds the task
+   101 DShow log-line assertions and fixtures for a JSON line in a log, `name = value`, a
+   quoted password with spaces and an unquoted password containing `&` and `;`.
 9. **Manifest v2, the README agent guide** and the optional "What went wrong and roughly
    when?" field: `format_version`, `rule_version`, stable rule ids, `files[]`, `listed[]`
-   and `omitted[]`, sanitized names and synthetic ids, the failure-policy outcomes. The
-   `receiver` field is filled in once slice 11 provides a fingerprint. The check that the
+   and `omitted[]`, sanitized names and synthetic ids, the failure-policy outcomes, and the
+   cross-file scrub over the input-derived strings of the manifest and README, in memory. The
+   `receiver` field is set in slice 13. The check that the
    UI, README and manifest agree on status and reasons is finished in slice 13, when the
    UI is wired.
-10. **`package.py` and `verify.py`:** the ZIP writer, then the verifier's three checks (the
-   known-field list, the empty/boolean/`null` exemptions, no removed value remaining, and
-   the exact final-archive check with the receiver's limits) with the injected-failure tests and
-   the blocking policy.
+10. **`package.py` and `verify.py`:** the ZIP writer, then the verifier's three checks on the
+   finished ZIP (the secret-path list with the empty/boolean/`null` exemptions and the URL
+   field form, no removed value remaining in the search area, and the exact final-archive
+   check with the receiver's limits and 1 GiB ZIP cap) with the injected-failure tests and the
+   blocking policy.
 11. **Add pyrage, then `crypto.py` and `receivers.py`** (no Qt): `age1...` validation,
     fingerprint, encryption, and the per-user receivers store. The PR records the
     pre-adoption checks. Tests: an encrypt round trip decrypted with the `age` CLI, which CI
     installs, using test-only keys, and a different identity failing to decrypt; fixed
     fingerprint examples that match the shell computation; rejection of SSH, passphrase and
     identity-file input; malformed keys.
-12. **Sender screens:** the receivers manager (paste, file, drag and drop, fingerprint
-    check, replace, remove); the receiver dropdown and "Encrypted for" line; the blocked
-    state with guidance; the timestamp-only `.zip.age` name.
-13. **Wiring and switch-over:** the `jobs` worker that runs the whole pipeline (collect,
-    redact, verify, package, encrypt, publish), a hidden `--smoke-export`
-    entry point for packaged smoke tests (recipient, synthetic fixture and output path as
-    arguments; the CI harness decrypts, never the app), the live ciphertext-only check, then
-    deletion of the old redaction module, the second scanner and their tests, and deletion or
+12. **Receivers manager:** paste, file, drag and drop, fingerprint check, replace, remove.
+    Nothing in the window claims encryption yet, because Run still uses the old exporter.
+13. **Wiring and switch-over:** the `jobs` worker that runs the whole pipeline in order (read,
+    redact and scrub in memory; package; verify the ZIP; encrypt; publish); the encryption
+    UI, which arrives together with the encrypted pipeline: the receiver dropdown and
+    "Encrypted for" line, the blocked state with guidance and the timestamp-only `.zip.age`
+    name; the manifest's `receiver` field, set from the selected receiver's label and slice 11
+    fingerprint; a hidden `--smoke-export` entry point for packaged smoke tests (recipient,
+    synthetic fixture and output path as arguments; the CI harness decrypts, never the app);
+    the live ciphertext-only check; then deletion of the old redaction module, the second scanner and their tests, and deletion or
     replacement of `backup.py`. The rule version is bumped. The remaining CodeQL alerts close
     here because the flagged code is gone. The Windows packaging job runs the encrypted smoke
     export.
@@ -1060,7 +1128,7 @@ Fixtures are synthetic and modeled on the captured shapes; real data is never co
     Windows packaging tests to assert that the built artifacts contain nothing from `skills/`,
     and adds the contributor note about manifest and placeholder changes to `AGENTS.md`; the
     skill-update rule starts here.
-15. **Beta:** gated on slices 2 to 14 passing and on an end-to-end export from the
+15. **Sender beta:** gated on slices 2 to 14 passing and on an end-to-end export from the
     reference install with maintainer-owned canary values planted in each known field,
     which must come out redacted. Before a beta is promoted to a full release, Morgan also runs,
     on that beta, a few rounds of collection and analysis on their own setup, which is
@@ -1093,28 +1161,36 @@ redaction, verification and crypto stay independent of Qt.
 - With no receiver configured, Run is blocked and nothing is written to Dropbox.
 - Nothing but the finished ciphertext, or its `.incomplete` form, is ever written to the
   Dropbox folder, including on cancel and failure.
-- Staging holds only redacted bytes; the temporary directory is deleted on success,
-  cancel and failure, and stale directories are swept at startup.
+- Nothing is written to disk until redaction and the cross-file scrub have finished in
+  memory; the per-run staging directory (unique, owner-only) holds only the redacted ZIP and
+  its ciphertext, is deleted on success, cancel and failure, and is swept at startup if a
+  crash left it behind for more than an hour.
+- Keys, certificates and databases are recognized by extension and listed by size only;
+  they are never opened or hashed.
 - Synthetic stream keys, OAuth tokens, the websocket password and other secret-named
   values are absent from every decrypted file and from UI and application messages, and no
   secret value is recorded in the manifest or README, including from a JSON line in a log,
-  `name = value` and a quoted password with spaces. Every other OBS setting is unchanged after
-  parsing, except the entries in `redactions[]` and the user-name scrub.
-- Every URL field and every URL in a log or note keeps only scheme, host and explicit
-  port (`file:` URLs keep their path), and no URL keeps a `user:password@`:
+  `name = value`, a quoted password with spaces, an unquoted password containing `&` or `;`
+  and a browser dock URL inside `ExtraBrowserDocks`. Every other OBS setting is unchanged
+  after parsing, except the entries in `redactions[]` and the user-name scrub.
+- Every URL field and every URL in free text keeps only scheme, host and explicit
+  port (the one exception: `file:` URLs keep their path), and no URL keeps its userinfo:
   `https://blerp.com/blah/?token=SOMEKEY`, `https://mfcalerts.com/api/SOMEKEY`, an `rtmp://`
   ingest URL with a key, and a URL with userinfo and a fragment all come out with a `url`
-  placeholder after the host. A secret-named pair in a log is redacted whatever its value looks
-  like.
+  placeholder after the host, and userinfo becomes a `url` placeholder before the kept `@`.
+  A secret-named pair in a log is redacted whatever its value looks like.
 - Both same-model camera identifiers in the task 101 fixture survive byte for byte and
   stay distinct.
 - Backups (`*.bak`, `*.json.bak`, `*.ini.bak`, `*.json.v1`) are never opened, collected or
   hashed; they appear in the manifest as `backup_excluded` under a sanitized path. Nothing under
   `plugin_config/obs-browser` is ever opened.
 - The verifier accepts empty, boolean and `null` values, requires a placeholder where a
-  value was removed, and blocks the export when the redactor skips a known field, its ledger
-  misses a placeholder or the ZIP gains a member. The final ZIP's member names and bytes match
-  the verified set exactly: `README.txt`, `manifest.json` and the `files[]` paths.
+  value was removed from a secret path and the stripped form in a URL field, does not block
+  on a removed value (such as `password` or `settings`) that equals a manifest key, enum value
+  or fixed README wording, and blocks the export when the redactor skips a secret path, its
+  ledger misses a placeholder or the ZIP gains a member. The final ZIP's member names and
+  bytes match the verified set exactly: `README.txt`, `manifest.json` and the `files[]`
+  paths.
 - A file that fails to parse or redact is omitted and listed in `omitted[]`, and the run is
   `partial`; a verifier failure or a systemic error blocks the export. The UI, README and
   manifest report the same status and reasons.
@@ -1123,9 +1199,9 @@ redaction, verification and crypto stay independent of Qt.
   fields are recorded as blank.
 - Other vendors' application data (Lovense and similar) is never read.
 - The original OBS tree is byte-for-byte unchanged; the app never terminates OBS.
-- **Portable core:** the collection, redaction, URL, manifest, verifier, placeholder and
-  crypto modules import with no Qt and no Windows-only module, and their whole test suite
-  passes on both Linux and Windows CI. The same synthetic fixture tree, collected from a
+- **Portable core:** the collection, redaction, URL, manifest, verifier, placeholder,
+  crypto and output modules import with no Qt and no Windows-only module, and the whole test
+  suite passes on both Linux and Windows CI. The same synthetic fixture tree, collected from a
   directory path, produces the same collected files and redactions on both. The plugin
   inventory's PE fields need `pefile` and are tested against synthetic PE fixtures.
 - **Windows only:** the GUI, the NSIS installer, the updater, OBS and Dropbox discovery
@@ -1184,7 +1260,7 @@ version source; the per-file size cap is
 
 Settled in the simplification (2026-12-15): redaction is best effort, aimed at Rin's
 primary credentials and the obvious patterns; every URL keeps only scheme, host and
-port, with no per-host rules; the sender-side opaque-token heuristic and its tuning are
-gone; the verifier checks known fields, leftover removed values and the final archive,
-and blocks on failure; detection of what slips through moves to the receiver skill's
-credential report.
+port (a `file:` URL keeps its path), with no per-host rules; the sender-side opaque-token
+heuristic and its tuning are gone; the verifier checks secret paths and URL fields,
+leftover removed values and the final archive, and blocks on failure; detection of what
+slips through moves to the receiver skill's credential report.
